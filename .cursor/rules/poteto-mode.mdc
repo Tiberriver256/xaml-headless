@@ -1,0 +1,13 @@
+---
+description: Non-negotiable Poteto Mode principles, deslop gate, and verification rules for xaml-headless.
+alwaysApply: true
+---
+
+Follow `AGENTS.md` at the repository root as non-negotiable rules for every task in `xaml-headless`.
+
+Key project skills in `.agents/skills/`:
+- `.agents/skills/poteto-mode/SKILL.md` (and `worker.md` for subagents)
+- `.agents/skills/deslop/SKILL.md` (run before every commit)
+- `.agents/skills/unslop/SKILL.md` (run on all prose, docs, and replies)
+- `.agents/skills/benchmark-checklist/SKILL.md` (run on every perf measurement)
+- `.agents/skills/verify-xaml-headless/SKILL.md` (run before declaring done)

@@ -251,6 +251,7 @@ Measured in `Release` mode on **Linux x64** (`.NET 10.0.15`, 4 vCPUs, no GPU):
 | [**Onboarding Your Design System**](docs/onboarding-design-system.md) | Step-by-step playbook for wiring your own WPF/MAUI component kit or Figma-to-XAML compiler into fast SHA-256 CI gates. |
 | [**Benchmarks & Profiling**](docs/benchmarks.md) | Optimization breakdowns (`-39%` WPF latency / `-63%` alloc), `RenderPhaseTimings` telemetry, and CI runner capacity planning. |
 | [**Public API Reference**](docs/api-reference.md) | Complete signatures for `XamlHeadless.Core`, `XamlHeadless.Wpf`, `XamlHeadless.Maui`, and `XamlHeadless.Verification`. |
+| [**Engineering Rules (Poteto Mode)**](AGENTS.md) | Non-negotiable 24-principle engineering rules (`pstack`) plus workspace skills (`poteto-mode`, `deslop`, `unslop`, `benchmark-checklist`, `verify-xaml-headless`). |
 
 ---
 
