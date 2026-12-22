@@ -28,18 +28,19 @@ For each constructible component, `ComponentStateMachineBuilder.Build(type, maxS
 
 When `RawStateSpaceSize <= maxStatesPerComponent`, `ComponentStateMachine.IsExhaustive` is `true` and `tryEveryInputInEveryState: true` emits every single-axis input edge from every state (`States.Count * sum(axis.Values.Count - 1)` directed transitions). When a component exceeds the state cap, `IsExhaustive` is `false` and the generator guarantees **100% coverage of every individual value on every axis** while avoiding conflicting `Minimum*` / `Maximum*` range mutations in the same bucket. Pass `ModelTestOptions.Exhaustive()` (or `--exhaustive` on the CLI) to remove the cap.
 
-### 3. Live stateful transition walks and four oracles
+### 3. Live stateful transition walks and five oracles
 
-Instead of creating a fresh control per state, `LibraryModelTestRunner` walks planned transitions sequentially on the same live control instance and checks four oracles:
+Instead of creating a fresh control per state, `LibraryModelTestRunner` mounts and renders `s0` once so implicit WPF/MAUI `Style` setters are captured in the baseline state, then walks planned transitions sequentially on the same live control instance and checks five oracles:
 
 - **`PropertyConformance`.** After every transition, reads back each mutated property from the live instance and flags silently ignored setters or unexpected clobbering.
 - **`RoundTripVisualInvariance`.** Transitions `s0 -> sK -> s0` on the same live instance and verifies the returned `PixelSha256` matches initial `s0`, catching dirty invalidation bugs and leaked visual states.
 - **`Commutativity`.** Runs `Set A then Set B` on one live instance and `Set B then Set A` on a second live instance for non-conflicting axis pairs, flagging property or pixel divergence caused by order-dependent setters.
+- **`RuntimeFault`.** Records any exception thrown by a property setter, visual-state transition, render pass, or uncaught `async void` callback instead of dropping errors silently.
 - **`SpecOracle`.** Accepts an optional `Func<object, ComponentState, RenderArtifact, IReadOnlyList<string>>` callback on `ModelTestOptions` so a design-system compiler can assert exact Figma or token expectations at every step.
 
 ### 4. Async-void fault containment
 
-Unmodified UI libraries sometimes trigger `async void` property-changed handlers when state properties flip (for example, `UraniumUI.Material.Attachments.BackdropView.SlideToState`). `LibraryModelTestRunner` installs a scoped `CapturingSynchronizationContext` around transitions so uncaught `async void` exceptions are contained instead of terminating the test runner process.
+Unmodified UI libraries sometimes trigger `async void` property-changed handlers when state properties flip (for example, `UraniumUI.Material.Attachments.BackdropView.SlideToState`). `LibraryModelTestRunner` installs a scoped `CapturingSynchronizationContext` around transitions so uncaught `async void` exceptions are contained and drained into `ModelOracleKind.RuntimeFault` violations instead of terminating the test runner process.
 
 ## Running Time to test on all 9 libraries
 
@@ -54,16 +55,16 @@ Measured in `Release` mode on Linux x64 (`.NET 10.0.15`, 4 vCPUs, `360x180` CI h
 
 | Framework | Library | Components (rendered / discovered) | Exhaustive / constructible | States | Live transitions | Oracle checks (passed / total) | Violations | Time to test |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| WPF | WPF-UI `4.3.0` | `63 / 68` | `40 / 65` | `438` | `1,762` | `1,906 / 1,934` | `28` | `9.78 s` |
-| WPF | MaterialDesignInXAML `5.4.0` | `42 / 44` | `28 / 42` | `305` | `1,033` | `1,093 / 1,115` | `22` | `8.77 s` |
-| WPF | MahApps.Metro `3.0.0` | `69 / 78` | `40 / 69` | `517` | `1,438` | `1,894 / 1,934` | `40` | `7.13 s` |
-| WPF | HandyControl `3.5.1` | `119 / 124` | `91 / 119` | `682` | `2,262` | `2,474 / 2,490` | `16` | `8.36 s` |
-| WPF | ModernWpfUI `0.9.6` | `40 / 44` | `24 / 41` | `290` | `957` | `1,035 / 1,046` | `11` | `3.68 s` |
-| .NET MAUI | UraniumUI.Material `3.0.0` | `21 / 24` | `10 / 21` | `187` | `636` | `753 / 762` | `9` | `1.41 s` |
-| .NET MAUI | AlohaKit `1.0.100` | `18 / 20` | `13 / 19` | `118` | `345` | `404 / 408` | `4` | `387 ms` |
-| .NET MAUI | Syncfusion.Maui.Toolkit `1.0.13` | `43 / 55` | `10 / 44` | `465` | `1,481` | `1,949 / 1,972` | `23` | `2.22 s` |
-| .NET MAUI | CommunityToolkit.Maui `14.2.2` | `8 / 9` | `6 / 8` | `52` | `178` | `173 / 197` | `24` | `442 ms` |
-| **Total** | **9 unmodified libraries** | **`423 / 466`** | **`262 / 428`** | **`3,054`** | **`10,092`** | **`11,681 / 11,858`** | **`177`** | **`42.18 s`** |
+| WPF | WPF-UI `4.3.0` | `63 / 68` | `40 / 65` | `438` | `1,762` | `1,919 / 1,980` | `61` | `8.69 s` |
+| WPF | MaterialDesignInXAML `5.4.0` | `42 / 44` | `28 / 42` | `305` | `1,033` | `1,099 / 1,117` | `18` | `7.21 s` |
+| WPF | MahApps.Metro `3.0.0` | `69 / 78` | `40 / 69` | `517` | `1,438` | `1,900 / 1,934` | `34` | `6.59 s` |
+| WPF | HandyControl `3.5.1` | `119 / 124` | `91 / 119` | `682` | `2,262` | `2,477 / 2,576` | `99` | `8.63 s` |
+| WPF | ModernWpfUI `0.9.6` | `40 / 44` | `24 / 41` | `290` | `957` | `1,034 / 1,106` | `72` | `3.66 s` |
+| .NET MAUI | UraniumUI.Material `3.0.0` | `21 / 24` | `10 / 21` | `187` | `636` | `753 / 790` | `37` | `1.19 s` |
+| .NET MAUI | AlohaKit `1.0.100` | `18 / 20` | `13 / 19` | `118` | `345` | `405 / 411` | `6` | `502 ms` |
+| .NET MAUI | Syncfusion.Maui.Toolkit `1.0.13` | `43 / 55` | `10 / 44` | `465` | `1,481` | `1,947 / 2,012` | `65` | `1.82 s` |
+| .NET MAUI | CommunityToolkit.Maui `14.2.2` | `8 / 9` | `6 / 8` | `52` | `178` | `176 / 198` | `22` | `166 ms` |
+| **Total** | **9 unmodified libraries** | **`423 / 466`** | **`262 / 428`** | **`3,054`** | **`10,092`** | **`11,710 / 12,124`** | **`414`** | **`38.46 s`** |
 
 ## Running on your own design system (with a custom spec oracle)
 

@@ -153,33 +153,50 @@ public sealed class HeadlessMauiEngine : IDisposable
             ConfigureEnvironment(options);
         InjectToolkitTextMeasurers(profile);
 
-        var context = new HeadlessMauiContext(profile, Fonts);
-
         Color bgColor = options.BackgroundHex is not null
             ? Color.FromArgb(options.BackgroundHex)
             : Color.FromArgb(options.Theme == TargetTheme.Dark
                 ? profile.DefaultSurfaceDarkHex
                 : profile.DefaultSurfaceLightHex);
 
-        var page = new ContentPage
-        {
-            BackgroundColor = bgColor,
-            Content = content
-        };
+        HeadlessMauiContext context;
+        ContentPage page;
+        Window window;
 
-        var window = new Window();
-        var windowHandler = new HeadlessWindowHandler(context);
-        windowHandler.SetVirtualView(window);
-        window.Handler = windowHandler;
-
-        if (Application.Current is HeadlessMauiApplication headlessApp)
+        if (content.Parent is ContentPage existingPage
+            && ReferenceEquals(existingPage.Content, content)
+            && existingPage.Parent is Window existingWindow
+            && existingPage.Handler is HeadlessViewHandler { MauiContext: HeadlessMauiContext existingCtx }
+            && existingCtx.Profile.Kind == profile.Kind)
         {
-            headlessApp.Handler ??= new HeadlessViewHandler(context);
-            headlessApp.SetActiveWindow(window, page);
+            page = existingPage;
+            window = existingWindow;
+            context = existingCtx;
+            page.BackgroundColor = bgColor;
         }
         else
         {
-            window.Page = page;
+            context = new HeadlessMauiContext(profile, Fonts);
+            page = new ContentPage
+            {
+                BackgroundColor = bgColor,
+                Content = content
+            };
+
+            window = new Window();
+            var windowHandler = new HeadlessWindowHandler(context);
+            windowHandler.SetVirtualView(window);
+            window.Handler = windowHandler;
+
+            if (Application.Current is HeadlessMauiApplication headlessApp)
+            {
+                headlessApp.Handler ??= new HeadlessViewHandler(context);
+                headlessApp.SetActiveWindow(window, page);
+            }
+            else
+            {
+                window.Page = page;
+            }
         }
 
         HeadlessViewHandler.EnsureHandlerTree(page, context);
@@ -194,6 +211,7 @@ public sealed class HeadlessMauiEngine : IDisposable
 
         // Animation & async-void settle pass (e.g., UraniumUI InputField's await Task.Delay(100) + AlohaKit FadeTo)
         phaseSw.Restart();
+        int animTicksBefore = context.TotalAnimationTicks;
         NotifyLoadedRecursive(page);
         if (options.SettleDelayMs > 0)
             Thread.Sleep(options.SettleDelayMs);
@@ -201,8 +219,8 @@ public sealed class HeadlessMauiEngine : IDisposable
             context.AdvanceVirtualFrames(options.VirtualAnimationFrames);
         double animMs = phaseSw.Elapsed.TotalMilliseconds;
 
-        // Re-layout settle pass only when wall-clock settle or virtual animations actually ran
-        if (options.SettleDelayMs > 0 || context.TotalAnimationTicks > 0)
+        // Re-layout settle pass only when wall-clock settle or new virtual animations actually ran
+        if (options.SettleDelayMs > 0 || context.TotalAnimationTicks > animTicksBefore)
         {
             phaseSw.Restart();
             HeadlessViewHandler.EnsureHandlerTree(page, context);
@@ -485,7 +503,7 @@ public sealed class HeadlessMauiEngine : IDisposable
 
     private static void NotifyLoadedRecursive(IView view)
     {
-        if (view is VisualElement ve)
+        if (view is VisualElement ve && !ve.IsLoaded)
             SendLoadedMethod?.Invoke(ve, null);
 
         if (view is CollectionView cv && cv.Handler?.PlatformView is HeadlessPlatformNode { MaterializedItems: { Count: > 0 } items })

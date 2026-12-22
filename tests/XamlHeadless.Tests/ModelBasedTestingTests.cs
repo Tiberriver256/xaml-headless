@@ -522,6 +522,175 @@ public sealed class ModelBasedTestingTests : IDisposable
         Assert.True(report.Components.Single(c => c.ComponentName == nameof(TwoFlagCleanButton)).IsExhaustive);
         Assert.False(report.Components.Single(c => c.ComponentName == nameof(HighDimensionalMauiControl)).IsExhaustive);
     }
+
+    [Fact]
+    public void MauiEngine_ReRenderingSameLiveViewTwice_ProducesIdenticalPixels_AndFiresLoadedOnce()
+    {
+        using var engine = new HeadlessMauiEngine();
+        var options = HeadlessRenderOptions.ForMaui(PlatformProfileKind.MauiAndroid, 240, 120, 1.0).InCiHashMode();
+        engine.ConfigureEnvironment(options);
+
+        int loadedCount = 0;
+        var btn = new Microsoft.Maui.Controls.Button
+        {
+            Text = "Live",
+            WidthRequest = 160,
+            HeightRequest = 44,
+            BackgroundColor = Microsoft.Maui.Graphics.Colors.CornflowerBlue
+        };
+        btn.Loaded += (_, _) =>
+        {
+            loadedCount++;
+            // Simulate a real library control (like PickerField/SfChip) whose Loaded handler mutates state if re-fired
+            if (loadedCount > 1)
+                btn.BackgroundColor = Microsoft.Maui.Graphics.Colors.Crimson;
+        };
+
+        var r1 = engine.RenderView("MBT", "Live1", btn, options, _tempDir);
+        var pageAfter1 = btn.Parent;
+        var r2 = engine.RenderView("MBT", "Live2", btn, options, _tempDir);
+        var pageAfter2 = btn.Parent;
+
+        Assert.Equal(1, loadedCount);
+        Assert.Same(pageAfter1, pageAfter2);
+        Assert.Equal(r1.PixelSha256, r2.PixelSha256);
+    }
+
+    [Fact]
+    public void ModelBasedRunner_WpfStyledDefault_CapturesPostStyleBaselineForRoundTrip()
+    {
+        var options = HeadlessRenderOptions.ForWpf(300, 140, 1.0, TargetTheme.Light).InCiHashMode();
+
+        var report = StaThreadRunner.Run(() =>
+        {
+            using var engine = new HeadlessWpfEngine();
+            var style = new System.Windows.Style(typeof(StyledDefaultWpfButton));
+            style.Setters.Add(new System.Windows.Setter(StyledDefaultWpfButton.ToneProperty, DemoTone.Secondary));
+            var dict = new System.Windows.ResourceDictionary { { typeof(StyledDefaultWpfButton), style } };
+            engine.LoadResourceDictionaries([dict]);
+
+            return LibraryModelTestRunner.RunForTypes(
+                libraryName: "WpfStyledDefaultTest",
+                assemblyName: typeof(StyledDefaultWpfButton).Assembly.GetName().Name!,
+                framework: "WPF",
+                candidateTypes: [typeof(StyledDefaultWpfButton)],
+                baseControlType: typeof(FrameworkElement),
+                renderState: (instance, _, sceneId) => engine.RenderElement("MBT", sceneId, (FrameworkElement)instance, options, _tempDir),
+                testOptions: new ModelTestOptions(
+                    MaxStatesPerComponent: 8,
+                    TryEveryInputInEveryState: false,
+                    CheckPropertyConformance: true,
+                    CheckRoundTripVisualInvariance: true,
+                    MaxRoundTripChecksPerComponent: 3,
+                    CheckCommutativity: false));
+        });
+
+        var comp = Assert.Single(report.Components);
+        Assert.True(comp.RoundTripChecksTotal >= 1);
+        Assert.Equal(comp.RoundTripChecksTotal, comp.RoundTripChecksPassed);
+        Assert.Equal(0, report.OracleViolationCount);
+    }
+
+    [Fact]
+    public void RuntimeFaultOracle_ReportsSetterAndAsyncVoidAndRenderExceptions_InsteadOfDroppingThem()
+    {
+        using var engine = new HeadlessMauiEngine();
+        var options = HeadlessRenderOptions.ForMaui(PlatformProfileKind.MauiAndroid, 240, 120, 1.0).InCiHashMode();
+        engine.ConfigureEnvironment(options);
+
+        var report = LibraryModelTestRunner.RunForTypes(
+            libraryName: "RuntimeFaultTest",
+            assemblyName: typeof(ThrowingSetterButton).Assembly.GetName().Name!,
+            framework: ".NET MAUI",
+            candidateTypes: [typeof(ThrowingSetterButton), typeof(AsyncVoidThrowingMauiControl)],
+            baseControlType: typeof(Microsoft.Maui.Controls.View),
+            renderState: (instance, state, sceneId) =>
+            {
+                if (instance is ThrowingSetterButton && state.Id == 1)
+                    throw new InvalidOperationException("Simulated render crash");
+                return engine.RenderView("MBT", sceneId, (Microsoft.Maui.Controls.View)instance, options, _tempDir);
+            },
+            testOptions: new ModelTestOptions(
+                MaxStatesPerComponent: 8,
+                CheckPropertyConformance: true,
+                CheckRoundTripVisualInvariance: false,
+                CheckCommutativity: false));
+
+        // 1. Throwing property setter must be reported as RuntimeFault (not silently dropped!)
+        Assert.Contains(report.Violations!, v =>
+            v.Kind == ModelOracleKind.RuntimeFault
+            && v.ComponentName == nameof(ThrowingSetterButton)
+            && v.Message.Contains("Setter", StringComparison.OrdinalIgnoreCase));
+
+        // 2. Render exception must be reported as RuntimeFault
+        Assert.Contains(report.Violations!, v =>
+            v.Kind == ModelOracleKind.RuntimeFault
+            && v.ComponentName == nameof(ThrowingSetterButton)
+            && v.Message.Contains("Simulated render crash", StringComparison.Ordinal));
+
+        // 3. Uncaught async void exception must be contained AND reported as RuntimeFault
+        Assert.Contains(report.Violations!, v =>
+            v.Kind == ModelOracleKind.RuntimeFault
+            && v.ComponentName == nameof(AsyncVoidThrowingMauiControl)
+            && v.Message.Contains("async void", StringComparison.OrdinalIgnoreCase));
+    }
+}
+
+public sealed class ThrowingSetterButton : Microsoft.Maui.Controls.Button
+{
+    private bool _explodesOnSet;
+    public bool ExplodesOnSet
+    {
+        get => _explodesOnSet;
+        set
+        {
+            if (value)
+                throw new NullReferenceException("Simulated unhandled setter NRE");
+            _explodesOnSet = value;
+        }
+    }
+
+    public ThrowingSetterButton() => Text = "Boom";
+}
+
+public enum DemoTone { Primary, Secondary, Danger }
+
+public sealed class StyledDefaultWpfButton : System.Windows.Controls.Border
+{
+    public static readonly DependencyProperty ToneProperty = DependencyProperty.Register(
+        nameof(Tone),
+        typeof(DemoTone),
+        typeof(StyledDefaultWpfButton),
+        new FrameworkPropertyMetadata(DemoTone.Primary, OnToneChanged));
+
+    public DemoTone Tone
+    {
+        get => (DemoTone)GetValue(ToneProperty);
+        set => SetValue(ToneProperty, value);
+    }
+
+    public StyledDefaultWpfButton()
+    {
+        Width = 120;
+        Height = 40;
+        ApplyToneVisual(Tone);
+    }
+
+    private static void OnToneChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
+    {
+        if (d is StyledDefaultWpfButton btn)
+            btn.ApplyToneVisual((DemoTone)e.NewValue);
+    }
+
+    private void ApplyToneVisual(DemoTone tone)
+    {
+        Background = tone switch
+        {
+            DemoTone.Primary => System.Windows.Media.Brushes.DodgerBlue,
+            DemoTone.Secondary => System.Windows.Media.Brushes.LightGray,
+            _ => System.Windows.Media.Brushes.Crimson
+        };
+    }
 }
 
 public sealed class TwoFlagCleanButton : Microsoft.Maui.Controls.Button

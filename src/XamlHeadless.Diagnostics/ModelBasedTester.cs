@@ -650,10 +650,53 @@ public static class LibraryModelTestRunner
                     continue;
 
                 constructible++;
+                var compDigests = new HashSet<string>(StringComparer.Ordinal);
+                var compViolations = new List<ModelOracleViolation>();
+                var renderedStateIds = new HashSet<int>();
+                int compFailed = 0;
+                int compTransitions = 0;
+                int compLiveTransitions = 0;
+                int propPassed = 0, propTotal = 0;
+                int rtPassed = 0, rtTotal = 0;
+                int commPassed = 0, commTotal = 0;
+
+                // Mount and render baseline s0 BEFORE reflecting initial property values so implicit WPF/MAUI
+                // Style setters (e.g. WPF-UI Button.Appearance=Secondary) are reflected in State 0!
+                var liveInstance = probe;
+                prepareInstance?.Invoke(liveInstance);
+                capturingSyncCtx.DrainFaults();
+
+                string? baselineSha = null;
+                RenderArtifact? art0 = null;
+                var placeholder0 = new ComponentState(0, "Default", new Dictionary<string, object>());
+                if (TryRender(liveInstance, placeholder0, $"{type.Name}_s0", renderState, out var renderedArt0, out var initRenderErr))
+                {
+                    art0 = renderedArt0;
+                    string sha0 = renderedArt0.PixelSha256!;
+                    baselineSha = sha0;
+                    renderedStateIds.Add(0);
+                    compDigests.Add(sha0);
+                    globalDigests.Add(sha0);
+                }
+                else
+                {
+                    compFailed++;
+                    failedRenders++;
+                    propTotal++;
+                    compViolations.Add(new ModelOracleViolation(
+                        ModelOracleKind.RuntimeFault,
+                        type.Name,
+                        0,
+                        "Init(s0)",
+                        initRenderErr ?? "Initial render failed"));
+                }
+
+                DrainAsyncFaults(capturingSyncCtx, type.Name, 0, "Init(s0)", compViolations, ref propTotal);
+
                 var machine = ComponentStateMachineBuilder.Build(
                     type,
                     opts.MaxStatesPerComponent,
-                    probe,
+                    liveInstance,
                     opts.TryEveryInputInEveryState);
 
                 if (machine.IsExhaustive) exhaustiveComponents++;
@@ -665,38 +708,12 @@ public static class LibraryModelTestRunner
                     : totalRawSpace + machine.RawStateSpaceSize;
 
                 var axisByName = machine.Axes.ToDictionary(a => a.Name, StringComparer.Ordinal);
-                var compDigests = new HashSet<string>(StringComparer.Ordinal);
-                var compViolations = new List<ModelOracleViolation>();
-                var renderedStateIds = new HashSet<int>();
-                int compFailed = 0;
-                int compTransitions = 0;
-                int compLiveTransitions = 0;
-                int propPassed = 0, propTotal = 0;
-                int rtPassed = 0, rtTotal = 0;
-                int commPassed = 0, commTotal = 0;
+                var state0 = machine.States[0];
+                if (art0 is not null)
+                    RunSpecOracle(opts.SpecOracle, liveInstance, state0, art0, type.Name, "Init(s0)", compViolations, ref propPassed, ref propTotal);
 
                 {
-                    var liveInstance = probe;
-                    prepareInstance?.Invoke(liveInstance);
-
-                    // Step 1: Render baseline State 0 on liveInstance
-                    string? baselineSha = null;
-                    int currentStateId = 0;
-                    var state0 = machine.States[0];
-                    if (TryRender(liveInstance, state0, $"{type.Name}_s0", renderState, out var art0))
-                    {
-                        string sha0 = art0.PixelSha256!;
-                        baselineSha = sha0;
-                        renderedStateIds.Add(0);
-                        compDigests.Add(sha0);
-                        globalDigests.Add(sha0);
-                        RunSpecOracle(opts.SpecOracle, liveInstance, state0, art0, type.Name, "Init(s0)", compViolations, ref propPassed, ref propTotal);
-                    }
-                    else
-                    {
-                        compFailed++;
-                        failedRenders++;
-                    }
+                    var liveAssignments = new Dictionary<string, object>(state0.Assignments, StringComparer.Ordinal);
 
                     // Step 2: Walk every planned transition on the SAME live instance
                     int stepIdx = 0;
@@ -707,18 +724,14 @@ public static class LibraryModelTestRunner
                         var toState = machine.States[tr.ToStateId];
 
                         // Move liveInstance to tr.FromStateId first if needed
-                        if (currentStateId != tr.FromStateId)
-                        {
-                            ApplyStateDelta(liveInstance, axisByName, machine.States[currentStateId].Assignments, fromState.Assignments, applyVisualState);
-                            currentStateId = tr.FromStateId;
-                        }
+                        ApplyStateDelta(liveInstance, axisByName, liveAssignments, fromState.Assignments, applyVisualState, type.Name, fromState.Id, $"Seek(s{fromState.Id})", compViolations, ref propTotal);
+                        var appliedProps = ApplyStateDelta(liveInstance, axisByName, liveAssignments, toState.Assignments, applyVisualState, type.Name, toState.Id, tr.Trigger, compViolations, ref propTotal);
+                        DrainAsyncFaults(capturingSyncCtx, type.Name, toState.Id, tr.Trigger, compViolations, ref propTotal);
 
-                        var appliedProps = ApplyStateDelta(liveInstance, axisByName, fromState.Assignments, toState.Assignments, applyVisualState);
-                        currentStateId = tr.ToStateId;
                         compLiveTransitions++;
                         totalLiveTransitions++;
 
-                        if (TryRender(liveInstance, toState, $"{type.Name}_t{stepIdx}_s{toState.Id}", renderState, out var art))
+                        if (TryRender(liveInstance, toState, $"{type.Name}_t{stepIdx}_s{toState.Id}", renderState, out var art, out var renderErr))
                         {
                             string sha = art.PixelSha256!;
                             renderedStateIds.Add(toState.Id);
@@ -733,17 +746,27 @@ public static class LibraryModelTestRunner
                             }
 
                             RunSpecOracle(opts.SpecOracle, liveInstance, toState, art, type.Name, tr.Trigger, compViolations, ref propPassed, ref propTotal);
+                            DrainAsyncFaults(capturingSyncCtx, type.Name, toState.Id, tr.Trigger, compViolations, ref propTotal);
                         }
                         else
                         {
                             compFailed++;
                             failedRenders++;
+                            propTotal++;
+                            compViolations.Add(new ModelOracleViolation(
+                                ModelOracleKind.RuntimeFault,
+                                type.Name,
+                                toState.Id,
+                                tr.Trigger,
+                                renderErr ?? "Render failed"));
+                            DrainAsyncFaults(capturingSyncCtx, type.Name, toState.Id, tr.Trigger, compViolations, ref propTotal);
+
                             // Recover a clean live instance only after a hard render exception
                             try
                             {
                                 liveInstance = Activator.CreateInstance(type)!;
                                 prepareInstance?.Invoke(liveInstance);
-                                currentStateId = 0;
+                                liveAssignments = new Dictionary<string, object>(state0.Assignments, StringComparer.Ordinal);
                             }
                             catch { break; }
                         }
@@ -756,20 +779,17 @@ public static class LibraryModelTestRunner
                         for (int sIdx = 1; sIdx < machine.States.Count && checksRun < opts.MaxRoundTripChecksPerComponent; sIdx++)
                         {
                             var target = machine.States[sIdx];
-                            if (currentStateId != target.Id)
-                            {
-                                ApplyStateDelta(liveInstance, axisByName, machine.States[currentStateId].Assignments, target.Assignments, applyVisualState);
-                                currentStateId = target.Id;
-                                _ = TryRender(liveInstance, target, $"{type.Name}_rt_to_s{target.Id}", renderState, out _);
-                            }
+                            var toApplied = ApplyStateDelta(liveInstance, axisByName, liveAssignments, target.Assignments, applyVisualState, type.Name, target.Id, $"RoundTripSeek(s{target.Id})", compViolations, ref propTotal);
+                            if (toApplied.Count > 0)
+                                _ = TryRender(liveInstance, target, $"{type.Name}_rt_to_s{target.Id}", renderState, out _, out _);
 
                             // Transition back to baseline s0 on the SAME live instance
-                            ApplyStateDelta(liveInstance, axisByName, target.Assignments, state0.Assignments, applyVisualState);
-                            currentStateId = 0;
+                            ApplyStateDelta(liveInstance, axisByName, liveAssignments, state0.Assignments, applyVisualState, type.Name, 0, $"RoundTripReturn(s{target.Id}->s0)", compViolations, ref propTotal);
+                            DrainAsyncFaults(capturingSyncCtx, type.Name, target.Id, $"RoundTrip(s0->{target.Label}->s0)", compViolations, ref propTotal);
                             compLiveTransitions++;
                             totalLiveTransitions++;
 
-                            if (TryRender(liveInstance, state0, $"{type.Name}_rt_back_s{target.Id}", renderState, out var backArt))
+                            if (TryRender(liveInstance, state0, $"{type.Name}_rt_back_s{target.Id}", renderState, out var backArt, out _))
                             {
                                 checksRun++;
                                 rtTotal++;
@@ -806,11 +826,12 @@ public static class LibraryModelTestRunner
                                 continue;
 
                             if (!TryRunCommutativityPair(
-                                    type, axA, axB, machine.States[0],
+                                    type, axA, axB, state0,
                                     renderState, prepareInstance,
                                     out bool commMatch, out string? mismatchDetail))
                                 continue;
 
+                            DrainAsyncFaults(capturingSyncCtx, type.Name, -1, $"Commutativity({axA.Name},{axB.Name})", compViolations, ref propTotal);
                             pairsRun++;
                             commTotal++;
                             if (commMatch)
@@ -898,34 +919,83 @@ public static class LibraryModelTestRunner
     private static List<(StateAxis Axis, object Expected)> ApplyStateDelta(
         object instance,
         IReadOnlyDictionary<string, StateAxis> axisByName,
-        IReadOnlyDictionary<string, object> from,
-        IReadOnlyDictionary<string, object> to,
-        Action<object, string>? applyVisualState)
+        Dictionary<string, object> liveAssignments,
+        IReadOnlyDictionary<string, object> target,
+        Action<object, string>? applyVisualState,
+        string componentName,
+        int stateId,
+        string trigger,
+        List<ModelOracleViolation> violations,
+        ref int oracleTotal)
     {
         var applied = new List<(StateAxis, object)>();
-        foreach (var (propName, val) in to)
+        foreach (var (propName, val) in target)
         {
-            if (from.TryGetValue(propName, out var prevVal) && Equals(prevVal, val))
+            if (liveAssignments.TryGetValue(propName, out var prevVal) && Equals(prevVal, val))
                 continue;
             if (!axisByName.TryGetValue(propName, out var axis))
                 continue;
 
             if (axis.Kind == StateAxisKind.VisualState)
             {
-                try { applyVisualState?.Invoke(instance, val.ToString() ?? string.Empty); }
-                catch { }
+                try
+                {
+                    applyVisualState?.Invoke(instance, val.ToString() ?? string.Empty);
+                    liveAssignments[propName] = val;
+                }
+                catch (Exception ex)
+                {
+                    oracleTotal++;
+                    violations.Add(new ModelOracleViolation(
+                        ModelOracleKind.RuntimeFault,
+                        componentName,
+                        stateId,
+                        trigger,
+                        $"VisualState '{val}' threw {ex.GetType().Name}: {ex.Message}"));
+                }
             }
             else if (axis.Property is not null)
             {
                 try
                 {
                     axis.Property.SetValue(instance, val);
+                    liveAssignments[propName] = val;
                     applied.Add((axis, val));
                 }
-                catch { /* Ignore domain-invalid setters guarded by control validation */ }
+                catch (Exception ex)
+                {
+                    var inner = ex is TargetInvocationException tie && tie.InnerException is not null ? tie.InnerException : ex;
+                    oracleTotal++;
+                    violations.Add(new ModelOracleViolation(
+                        ModelOracleKind.RuntimeFault,
+                        componentName,
+                        stateId,
+                        trigger,
+                        $"Setter '{axis.Name}={val}' threw {inner.GetType().Name}: {inner.Message}"));
+                }
             }
         }
         return applied;
+    }
+
+    private static void DrainAsyncFaults(
+        CapturingSynchronizationContext syncCtx,
+        string componentName,
+        int stateId,
+        string trigger,
+        List<ModelOracleViolation> violations,
+        ref int oracleTotal)
+    {
+        foreach (var ex in syncCtx.DrainFaults())
+        {
+            oracleTotal++;
+            violations.Add(new ModelOracleViolation(
+                ModelOracleKind.RuntimeFault,
+                componentName,
+                stateId,
+                trigger,
+                $"Uncaught async void {ex.GetType().Name}: {ex.Message}"));
+        }
     }
 
     private static bool TryRender(
@@ -933,16 +1003,24 @@ public static class LibraryModelTestRunner
         ComponentState state,
         string sceneId,
         Func<object, ComponentState, string, RenderArtifact> renderState,
-        out RenderArtifact artifact)
+        out RenderArtifact artifact,
+        out string? errorDetail)
     {
         try
         {
             artifact = renderState(instance, state, sceneId);
-            return !string.IsNullOrEmpty(artifact.PixelSha256) && artifact.NodeCount > 0;
+            if (!string.IsNullOrEmpty(artifact.PixelSha256) && artifact.NodeCount > 0)
+            {
+                errorDetail = null;
+                return true;
+            }
+            errorDetail = $"Empty render output (NodeCount={artifact.NodeCount}, PixelSha256='{artifact.PixelSha256}')";
+            return false;
         }
-        catch
+        catch (Exception ex)
         {
             artifact = default!;
+            errorDetail = $"Render threw {ex.GetType().Name}: {ex.Message}";
             return false;
         }
     }
@@ -1067,8 +1145,8 @@ public static class LibraryModelTestRunner
         };
         var statePair = new ComponentState(-1, $"{axA.Name}+{axB.Name}", merged);
 
-        if (!TryRender(instAB, statePair, $"{type.Name}_comm_ab", renderState, out var artAB)
-            || !TryRender(instBA, statePair, $"{type.Name}_comm_ba", renderState, out var artBA))
+        if (!TryRender(instAB, statePair, $"{type.Name}_comm_ab", renderState, out var artAB, out _)
+            || !TryRender(instBA, statePair, $"{type.Name}_comm_ba", renderState, out var artBA, out _))
             return false;
 
         object? readA1 = null, readB1 = null, readA2 = null, readB2 = null;
@@ -1100,16 +1178,28 @@ public static class LibraryModelTestRunner
 
     private sealed class CapturingSynchronizationContext : SynchronizationContext
     {
+        private readonly System.Collections.Concurrent.ConcurrentQueue<Exception> _faults = new();
+
+        public IReadOnlyList<Exception> DrainFaults()
+        {
+            if (_faults.IsEmpty)
+                return [];
+            var drained = new List<Exception>();
+            while (_faults.TryDequeue(out var ex))
+                drained.Add(ex);
+            return drained;
+        }
+
         public override void Post(SendOrPostCallback d, object? state)
         {
             try { d(state); }
-            catch { /* Contain async void control property-changed faults inside the test runner */ }
+            catch (Exception ex) { _faults.Enqueue(ex); }
         }
 
         public override void Send(SendOrPostCallback d, object? state)
         {
             try { d(state); }
-            catch { }
+            catch (Exception ex) { _faults.Enqueue(ex); }
         }
     }
 }
