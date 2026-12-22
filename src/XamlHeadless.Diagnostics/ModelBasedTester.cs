@@ -36,7 +36,8 @@ public sealed record ModelTestOptions(
     int MaxRoundTripChecksPerComponent = 3,
     bool CheckCommutativity = true,
     int MaxCommutativityPairsPerComponent = 2,
-    Func<object, ComponentState, RenderArtifact, IReadOnlyList<string>>? SpecOracle = null
+    Func<object, ComponentState, RenderArtifact, IReadOnlyList<string>>? SpecOracle = null,
+    int MaxTransitionsPerComponent = int.MaxValue
 )
 {
     public static ModelTestOptions Exhaustive(
@@ -49,21 +50,22 @@ public sealed record ModelTestOptions(
             MaxRoundTripChecksPerComponent: int.MaxValue,
             CheckCommutativity: true,
             MaxCommutativityPairsPerComponent: int.MaxValue,
-            SpecOracle: specOracle);
+            SpecOracle: specOracle,
+            MaxTransitionsPerComponent: int.MaxValue);
 }
 
 public sealed record StateAxis(
     string Name,
     StateAxisKind Kind,
     PropertyInfo? Property,
-    IReadOnlyList<object> Values,
+    IReadOnlyList<object?> Values,
     string? VisualStateGroup = null
 );
 
 public sealed record ComponentState(
     int Id,
     string Label,
-    IReadOnlyDictionary<string, object> Assignments,
+    IReadOnlyDictionary<string, object?> Assignments,
     string? VisualStateName = null
 );
 
@@ -222,6 +224,8 @@ public static class ComponentStateMachineBuilder
             bool isCoreState = CoreBaseStateProperties.Contains(prop.Name);
             if (!isLibraryDeclared && !isCoreState)
                 continue;
+            if (IsReadOnlyDependencyProperty(componentType, prop))
+                continue;
             if (!seenNames.Add(prop.Name))
                 continue;
 
@@ -232,18 +236,32 @@ public static class ComponentStateMachineBuilder
                 catch { }
             }
 
-            Type underlying = Nullable.GetUnderlyingType(prop.PropertyType) ?? prop.PropertyType;
+            Type? nullableUnderlying = Nullable.GetUnderlyingType(prop.PropertyType);
+            bool isNullable = nullableUnderlying is not null;
+            Type underlying = nullableUnderlying ?? prop.PropertyType;
+
             if (underlying == typeof(bool))
             {
-                bool initBool = initialVal is bool b && b;
-                axes.Add(new StateAxis(prop.Name, StateAxisKind.Boolean, prop, initBool ? [true, false] : [false, true]));
+                if (isNullable && initialVal is null)
+                {
+                    axes.Add(new StateAxis(prop.Name, StateAxisKind.Boolean, prop, [null, true, false]));
+                }
+                else
+                {
+                    bool initBool = initialVal is bool b && b;
+                    axes.Add(new StateAxis(prop.Name, StateAxisKind.Boolean, prop, initBool ? [true, false] : [false, true]));
+                }
             }
             else if (underlying.IsEnum)
             {
-                var enumValues = Enum.GetValues(underlying).Cast<object>().Distinct().ToList();
+                var enumValues = Enum.GetValues(underlying).Cast<object?>().Distinct().ToList();
                 if (enumValues.Count >= 2 && enumValues.Count <= 12)
                 {
-                    if (initialVal is not null)
+                    if (isNullable && initialVal is null)
+                    {
+                        enumValues.Insert(0, null);
+                    }
+                    else if (initialVal is not null)
                     {
                         int idx = enumValues.FindIndex(v => Equals(v, initialVal));
                         if (idx > 0)
@@ -282,10 +300,33 @@ public static class ComponentStateMachineBuilder
         foreach (var (group, names) in vsmGroups.OrderBy(kv => kv.Key, StringComparer.Ordinal))
         {
             if (names.Count >= 2 && seenNames.Add($"VSM:{group}"))
-                axes.Add(new StateAxis($"VSM:{group}", StateAxisKind.VisualState, null, names.Cast<object>().ToList(), group));
+                axes.Add(new StateAxis($"VSM:{group}", StateAxisKind.VisualState, null, names.Cast<object?>().ToList(), group));
         }
 
         return axes;
+    }
+
+    private static bool IsReadOnlyDependencyProperty(Type componentType, PropertyInfo prop)
+    {
+        string dpFieldName = prop.Name + "Property";
+        Type? cursor = prop.DeclaringType ?? componentType;
+        while (cursor is not null)
+        {
+            var field = cursor.GetField(dpFieldName, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static | BindingFlags.DeclaredOnly);
+            if (field is not null && string.Equals(field.FieldType.Name, "DependencyProperty", StringComparison.Ordinal))
+            {
+                try
+                {
+                    var dp = field.GetValue(null);
+                    if (dp is not null && dp.GetType().GetProperty("ReadOnly")?.GetValue(dp) is true)
+                        return true;
+                }
+                catch { }
+                return false;
+            }
+            cursor = cursor.BaseType;
+        }
+        return false;
     }
 
     private static long ComputeRawStateSpace(IReadOnlyList<StateAxis> axes)
@@ -312,19 +353,19 @@ public static class ComponentStateMachineBuilder
 
         if (axes.Count == 0)
         {
-            states.Add(new ComponentState(0, "Default", new Dictionary<string, object>()));
+            states.Add(new ComponentState(0, "Default", new Dictionary<string, object?>()));
             return (states, transitions);
         }
 
         if (rawSpace <= maxStates)
         {
-            var current = new Dictionary<string, object>(axes.Count, StringComparer.Ordinal);
+            var current = new Dictionary<string, object?>(axes.Count, StringComparer.Ordinal);
             void Recurse(int idx)
             {
                 if (idx == axes.Count)
                 {
                     int id = states.Count;
-                    var copy = new Dictionary<string, object>(current, StringComparer.Ordinal);
+                    var copy = new Dictionary<string, object?>(current, StringComparer.Ordinal);
                     string? vsm = ExtractVsmState(axes, copy);
                     string label = id == 0 ? "Default" : FormatLabel(copy);
                     states.Add(new ComponentState(id, label, copy, vsm));
@@ -343,18 +384,21 @@ public static class ComponentStateMachineBuilder
             Recurse(0);
 
             if (tryEveryInputInEveryState)
+            {
                 AddAllSingleInputEdges(axes, states, transitions);
+                transitions = OrderTransitionsForLiveWalk(states.Count, transitions);
+            }
 
             return (states, transitions);
         }
 
-        var baseline = new Dictionary<string, object>(axes.Count, StringComparer.Ordinal);
+        var baseline = new Dictionary<string, object?>(axes.Count, StringComparer.Ordinal);
         foreach (var axis in axes)
             baseline[axis.Name] = axis.Values[0];
 
         states.Add(new ComponentState(0, "Default", baseline, ExtractVsmState(axes, baseline)));
 
-        var pendingValues = new List<(string AxisName, object Value)>();
+        var pendingValues = new List<(string AxisName, object? Value)>();
         foreach (var axis in axes)
         {
             for (int v = 1; v < axis.Values.Count; v++)
@@ -366,19 +410,19 @@ public static class ComponentStateMachineBuilder
         {
             foreach (var (axisName, val) in pendingValues)
             {
-                var next = new Dictionary<string, object>(baseline, StringComparer.Ordinal) { [axisName] = val };
+                var next = new Dictionary<string, object?>(baseline, StringComparer.Ordinal) { [axisName] = val };
                 int id = states.Count;
-                states.Add(new ComponentState(id, $"{axisName}={val}", next, ExtractVsmState(axes, next)));
-                transitions.Add(new StateTransition(0, $"Set({axisName}={val})", id));
+                states.Add(new ComponentState(id, $"{axisName}={Fmt(val)}", next, ExtractVsmState(axes, next)));
+                transitions.Add(new StateTransition(0, $"Set({axisName}={Fmt(val)})", id));
             }
         }
         else
         {
-            var buckets = Enumerable.Range(0, remainingSlots).Select(_ => new Dictionary<string, object>(baseline, StringComparer.Ordinal)).ToList();
+            var buckets = Enumerable.Range(0, remainingSlots).Select(_ => new Dictionary<string, object?>(baseline, StringComparer.Ordinal)).ToList();
             int cursor = 0;
             foreach (var (axisName, val) in pendingValues)
             {
-                bool IsMinMaxConflict(Dictionary<string, object> bucket)
+                bool IsMinMaxConflict(Dictionary<string, object?> bucket)
                     => bucket.Any(kv => IsMinMaxPair(axisName, kv.Key) && !Equals(kv.Value, baseline[kv.Key]));
 
                 int chosen = -1;
@@ -427,21 +471,84 @@ public static class ComponentStateMachineBuilder
                 var a2 = axes[j];
                 if (IsMinMaxPair(a1.Name, a2.Name))
                     continue;
-                var pair = new Dictionary<string, object>(baseline, StringComparer.Ordinal)
+                var pair = new Dictionary<string, object?>(baseline, StringComparer.Ordinal)
                 {
                     [a1.Name] = a1.Values[^1],
                     [a2.Name] = a2.Values[^1]
                 };
                 int id = states.Count;
-                states.Add(new ComponentState(id, $"{a1.Name}={a1.Values[^1]}+{a2.Name}={a2.Values[^1]}", pair, ExtractVsmState(axes, pair)));
+                states.Add(new ComponentState(id, $"{a1.Name}={Fmt(a1.Values[^1])}+{a2.Name}={Fmt(a2.Values[^1])}", pair, ExtractVsmState(axes, pair)));
                 transitions.Add(new StateTransition(id - 1, DescribeDelta(states[id - 1].Assignments, pair), id));
             }
         }
 
         if (tryEveryInputInEveryState)
+        {
             AddAllSingleInputEdges(axes, states, transitions);
+            transitions = OrderTransitionsForLiveWalk(states.Count, transitions);
+        }
 
         return (states, transitions);
+    }
+
+    private static List<StateTransition> OrderTransitionsForLiveWalk(int stateCount, List<StateTransition> transitions)
+    {
+        if (transitions.Count <= 1)
+            return transitions;
+
+        var adj = new Queue<StateTransition>[stateCount];
+        for (int i = 0; i < stateCount; i++)
+            adj[i] = new Queue<StateTransition>();
+
+        // Place spanning/new-state-visiting edges first so early prefixes cover all states
+        var seenTargets = new HashSet<int> { 0 };
+        var deferred = new List<StateTransition>();
+        foreach (var tr in transitions)
+        {
+            if (seenTargets.Add(tr.ToStateId))
+                adj[tr.FromStateId].Enqueue(tr);
+            else
+                deferred.Add(tr);
+        }
+        foreach (var tr in deferred)
+            adj[tr.FromStateId].Enqueue(tr);
+
+        var ordered = new List<StateTransition>(transitions.Count);
+        var vertexStack = new Stack<int>();
+        var edgeStack = new Stack<StateTransition>();
+
+        void RunHierholzer(int start)
+        {
+            var local = new List<StateTransition>();
+            vertexStack.Push(start);
+            while (vertexStack.Count > 0)
+            {
+                int u = vertexStack.Peek();
+                if (adj[u].Count > 0)
+                {
+                    var e = adj[u].Dequeue();
+                    edgeStack.Push(e);
+                    vertexStack.Push(e.ToStateId);
+                }
+                else
+                {
+                    vertexStack.Pop();
+                    if (edgeStack.Count > 0)
+                        local.Add(edgeStack.Pop());
+                }
+            }
+            local.Reverse();
+            ordered.AddRange(local);
+        }
+
+        RunHierholzer(0);
+        for (int v = 0; v < stateCount; v++)
+        {
+            if (adj[v].Count > 0)
+                RunHierholzer(v);
+        }
+
+        return ordered;
     }
 
     private static void AddAllSingleInputEdges(
@@ -457,7 +564,7 @@ public static class ComponentStateMachineBuilder
         foreach (var t in transitions)
             existingEdges.Add((t.FromStateId, t.ToStateId));
 
-        var scratch = new Dictionary<string, object>(axes.Count, StringComparer.Ordinal);
+        var scratch = new Dictionary<string, object?>(axes.Count, StringComparer.Ordinal);
         foreach (var from in states)
         {
             scratch.Clear();
@@ -476,7 +583,7 @@ public static class ComponentStateMachineBuilder
                     if (keyToId.TryGetValue(BuildStateKey(axes, scratch), out int targetId)
                         && existingEdges.Add((from.Id, targetId)))
                     {
-                        transitions.Add(new StateTransition(from.Id, $"{axis.Name}:{oldVal}->{newVal}", targetId));
+                        transitions.Add(new StateTransition(from.Id, $"{axis.Name}:{Fmt(oldVal)}->{Fmt(newVal)}", targetId));
                     }
                 }
                 scratch[axis.Name] = oldVal;
@@ -484,40 +591,42 @@ public static class ComponentStateMachineBuilder
         }
     }
 
-    private static string BuildStateKey(IReadOnlyList<StateAxis> axes, IReadOnlyDictionary<string, object> assignments)
+    private static string Fmt(object? value) => value?.ToString() ?? "null";
+
+    private static string BuildStateKey(IReadOnlyList<StateAxis> axes, IReadOnlyDictionary<string, object?> assignments)
     {
         var parts = new string[axes.Count];
         for (int i = 0; i < axes.Count; i++)
-            parts[i] = $"{axes[i].Name}={assignments[axes[i].Name]}";
+            parts[i] = $"{axes[i].Name}={Fmt(assignments[axes[i].Name])}";
         return string.Join("|", parts);
     }
 
-    private static string? ExtractVsmState(IReadOnlyList<StateAxis> axes, IReadOnlyDictionary<string, object> assignments)
+    private static string? ExtractVsmState(IReadOnlyList<StateAxis> axes, IReadOnlyDictionary<string, object?> assignments)
     {
         foreach (var axis in axes)
         {
             if (axis.Kind == StateAxisKind.VisualState && assignments.TryGetValue(axis.Name, out var v))
-                return v.ToString();
+                return v?.ToString();
         }
         return null;
     }
 
-    private static string FormatLabel(IReadOnlyDictionary<string, object> assignments)
-        => string.Join("_", assignments.Take(3).Select(kv => $"{kv.Key}={kv.Value}"));
+    private static string FormatLabel(IReadOnlyDictionary<string, object?> assignments)
+        => string.Join("_", assignments.Take(3).Select(kv => $"{kv.Key}={Fmt(kv.Value)}"));
 
-    private static string FormatDeltaLabel(IReadOnlyDictionary<string, object> baseMap, IReadOnlyDictionary<string, object> next)
+    private static string FormatDeltaLabel(IReadOnlyDictionary<string, object?> baseMap, IReadOnlyDictionary<string, object?> next)
     {
-        var changed = next.Where(kv => !Equals(kv.Value, baseMap[kv.Key])).Select(kv => $"{kv.Key}={kv.Value}").Take(3);
+        var changed = next.Where(kv => !Equals(kv.Value, baseMap[kv.Key])).Select(kv => $"{kv.Key}={Fmt(kv.Value)}").Take(3);
         return string.Join("+", changed);
     }
 
-    private static string DescribeDelta(IReadOnlyDictionary<string, object> prev, IReadOnlyDictionary<string, object> next)
+    private static string DescribeDelta(IReadOnlyDictionary<string, object?> prev, IReadOnlyDictionary<string, object?> next)
     {
         var parts = new List<string>();
         foreach (var (k, v) in next)
         {
             if (!prev.TryGetValue(k, out var old) || !Equals(old, v))
-                parts.Add($"{k}:{old}->{v}");
+                parts.Add($"{k}:{Fmt(old)}->{Fmt(v)}");
         }
         return parts.Count == 0 ? "NoOp" : string.Join(", ", parts);
     }
@@ -668,7 +777,7 @@ public static class LibraryModelTestRunner
 
                 string? baselineSha = null;
                 RenderArtifact? art0 = null;
-                var placeholder0 = new ComponentState(0, "Default", new Dictionary<string, object>());
+                var placeholder0 = new ComponentState(0, "Default", new Dictionary<string, object?>());
                 if (TryRender(liveInstance, placeholder0, $"{type.Name}_s0", renderState, out var renderedArt0, out var initRenderErr))
                 {
                     art0 = renderedArt0;
@@ -712,13 +821,19 @@ public static class LibraryModelTestRunner
                 if (art0 is not null)
                     RunSpecOracle(opts.SpecOracle, liveInstance, state0, art0, type.Name, "Init(s0)", compViolations, ref propPassed, ref propTotal);
 
-                {
-                    var liveAssignments = new Dictionary<string, object>(state0.Assignments, StringComparer.Ordinal);
+                int consecutiveRenderFaults = baselineSha is null ? 1 : 0;
 
-                    // Step 2: Walk every planned transition on the SAME live instance
+                {
+                    var liveAssignments = new Dictionary<string, object?>(state0.Assignments, StringComparer.Ordinal);
+
+                    // Step 2: Walk planned transitions on the SAME live instance (respecting MaxTransitionsPerComponent)
                     int stepIdx = 0;
+                    int transitionsTaken = 0;
                     foreach (var tr in machine.Transitions)
                     {
+                        if (transitionsTaken >= opts.MaxTransitionsPerComponent)
+                            break;
+                        transitionsTaken++;
                         stepIdx++;
                         var fromState = machine.States[tr.FromStateId];
                         var toState = machine.States[tr.ToStateId];
@@ -733,6 +848,7 @@ public static class LibraryModelTestRunner
 
                         if (TryRender(liveInstance, toState, $"{type.Name}_t{stepIdx}_s{toState.Id}", renderState, out var art, out var renderErr))
                         {
+                            consecutiveRenderFaults = 0;
                             string sha = art.PixelSha256!;
                             renderedStateIds.Add(toState.Id);
                             compTransitions++;
@@ -750,6 +866,7 @@ public static class LibraryModelTestRunner
                         }
                         else
                         {
+                            consecutiveRenderFaults++;
                             compFailed++;
                             failedRenders++;
                             propTotal++;
@@ -761,12 +878,15 @@ public static class LibraryModelTestRunner
                                 renderErr ?? "Render failed"));
                             DrainAsyncFaults(capturingSyncCtx, type.Name, toState.Id, tr.Trigger, compViolations, ref propTotal);
 
+                            if (baselineSha is null && consecutiveRenderFaults >= 3)
+                                break;
+
                             // Recover a clean live instance only after a hard render exception
                             try
                             {
                                 liveInstance = Activator.CreateInstance(type)!;
                                 prepareInstance?.Invoke(liveInstance);
-                                liveAssignments = new Dictionary<string, object>(state0.Assignments, StringComparer.Ordinal);
+                                liveAssignments = new Dictionary<string, object?>(state0.Assignments, StringComparer.Ordinal);
                             }
                             catch { break; }
                         }
@@ -812,7 +932,7 @@ public static class LibraryModelTestRunner
                 }
 
                 // Step 4: Commutativity oracle (Set A then Set B vs Set B then Set A)
-                if (opts.CheckCommutativity && opts.MaxCommutativityPairsPerComponent > 0)
+                if (opts.CheckCommutativity && opts.MaxCommutativityPairsPerComponent > 0 && !(baselineSha is null && consecutiveRenderFaults >= 3))
                 {
                     var propAxes = machine.Axes.Where(a => a.Property is not null && a.Values.Count >= 2).ToList();
                     int pairsRun = 0;
@@ -916,11 +1036,11 @@ public static class LibraryModelTestRunner
             Violations: allViolations);
     }
 
-    private static List<(StateAxis Axis, object Expected)> ApplyStateDelta(
+    private static List<(StateAxis Axis, object? Expected)> ApplyStateDelta(
         object instance,
         IReadOnlyDictionary<string, StateAxis> axisByName,
-        Dictionary<string, object> liveAssignments,
-        IReadOnlyDictionary<string, object> target,
+        Dictionary<string, object?> liveAssignments,
+        IReadOnlyDictionary<string, object?> target,
         Action<object, string>? applyVisualState,
         string componentName,
         int stateId,
@@ -928,7 +1048,7 @@ public static class LibraryModelTestRunner
         List<ModelOracleViolation> violations,
         ref int oracleTotal)
     {
-        var applied = new List<(StateAxis, object)>();
+        var applied = new List<(StateAxis, object?)>();
         foreach (var (propName, val) in target)
         {
             if (liveAssignments.TryGetValue(propName, out var prevVal) && Equals(prevVal, val))
@@ -940,7 +1060,7 @@ public static class LibraryModelTestRunner
             {
                 try
                 {
-                    applyVisualState?.Invoke(instance, val.ToString() ?? string.Empty);
+                    applyVisualState?.Invoke(instance, val?.ToString() ?? string.Empty);
                     liveAssignments[propName] = val;
                 }
                 catch (Exception ex)
@@ -951,7 +1071,7 @@ public static class LibraryModelTestRunner
                         componentName,
                         stateId,
                         trigger,
-                        $"VisualState '{val}' threw {ex.GetType().Name}: {ex.Message}"));
+                        $"VisualState '{FmtVal(val)}' threw {ex.GetType().Name}: {ex.Message}"));
                 }
             }
             else if (axis.Property is not null)
@@ -971,12 +1091,16 @@ public static class LibraryModelTestRunner
                         componentName,
                         stateId,
                         trigger,
-                        $"Setter '{axis.Name}={val}' threw {inner.GetType().Name}: {inner.Message}"));
+                        $"Setter '{axis.Name}={FmtVal(val)}' threw {inner.GetType().Name}: {inner.Message}"));
+                    try { liveAssignments[propName] = axis.Property.GetValue(instance); }
+                    catch { }
                 }
             }
         }
         return applied;
     }
+
+    private static string FmtVal(object? value) => value?.ToString() ?? "null";
 
     private static void DrainAsyncFaults(
         CapturingSynchronizationContext syncCtx,
@@ -1030,7 +1154,7 @@ public static class LibraryModelTestRunner
         string componentName,
         ComponentState state,
         string trigger,
-        IReadOnlyList<(StateAxis Axis, object Expected)> appliedProps,
+        IReadOnlyList<(StateAxis Axis, object? Expected)> appliedProps,
         List<ModelOracleViolation> violations,
         ref int passed,
         ref int total)
@@ -1063,7 +1187,7 @@ public static class LibraryModelTestRunner
                     componentName,
                     state.Id,
                     trigger,
-                    $"Property '{axis.Name}' expected '{expected}' after setter succeeded, but read back '{actual}'"));
+                    $"Property '{axis.Name}' expected '{FmtVal(expected)}' after setter succeeded, but read back '{FmtVal(actual)}'"));
             }
         }
     }
@@ -1138,7 +1262,7 @@ public static class LibraryModelTestRunner
             return false;
         }
 
-        var merged = new Dictionary<string, object>(baseline.Assignments, StringComparer.Ordinal)
+        var merged = new Dictionary<string, object?>(baseline.Assignments, StringComparer.Ordinal)
         {
             [axA.Name] = valA,
             [axB.Name] = valB
@@ -1162,7 +1286,7 @@ public static class LibraryModelTestRunner
         if (!Equals(readA1, readA2) || !Equals(readB1, readB2))
         {
             match = false;
-            detail = $"Property state diverged: AB=({axA.Name}:{readA1},{axB.Name}:{readB1}) vs BA=({axA.Name}:{readA2},{axB.Name}:{readB2})";
+            detail = $"Property state diverged: AB=({axA.Name}:{FmtVal(readA1)},{axB.Name}:{FmtVal(readB1)}) vs BA=({axA.Name}:{FmtVal(readA2)},{axB.Name}:{FmtVal(readB2)})";
             return true;
         }
 

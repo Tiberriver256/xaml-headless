@@ -634,6 +634,299 @@ public sealed class ModelBasedTestingTests : IDisposable
             && v.ComponentName == nameof(AsyncVoidThrowingMauiControl)
             && v.Message.Contains("async void", StringComparison.OrdinalIgnoreCase));
     }
+
+    [Fact]
+    public void MauiEngine_LoadedMutatingLayoutWithoutAnimation_MatchesOnSecondRender()
+    {
+        using var engine = new HeadlessMauiEngine();
+        var options = HeadlessRenderOptions.ForMaui(PlatformProfileKind.MauiAndroid, 240, 120, 1.0).InCiHashMode();
+        engine.ConfigureEnvironment(options);
+
+        var grid = new Microsoft.Maui.Controls.Grid { WidthRequest = 160, HeightRequest = 48 };
+        var box = new Microsoft.Maui.Controls.BoxView
+        {
+            WidthRequest = 40,
+            HeightRequest = 20,
+            Color = Microsoft.Maui.Graphics.Colors.CornflowerBlue,
+            HorizontalOptions = LayoutOptions.Start,
+            VerticalOptions = LayoutOptions.Center
+        };
+        grid.Add(box);
+        grid.Loaded += (_, _) =>
+        {
+            // Mutates layout inside Loaded WITHOUT scheduling any animation (exact SfChip pattern!)
+            box.WidthRequest = 140;
+            box.Color = Microsoft.Maui.Graphics.Colors.ForestGreen;
+        };
+
+        var r1 = engine.RenderView("MBT", "LoadedLayout1", grid, options, _tempDir);
+        var r2 = engine.RenderView("MBT", "LoadedLayout2", grid, options, _tempDir);
+
+        Assert.Equal(r1.PixelSha256, r2.PixelSha256);
+    }
+
+    [Fact]
+    public void ComponentStateMachineBuilder_SkipsWpfReadOnlyDp_AndPreservesNullableEnumNullBaseline()
+    {
+        var options = HeadlessRenderOptions.ForWpf(300, 140, 1.0, TargetTheme.Light).InCiHashMode();
+
+        var report = StaThreadRunner.Run(() =>
+        {
+            using var engine = new HeadlessWpfEngine();
+            var machine = ComponentStateMachineBuilder.Build(typeof(ReadOnlyDpAndNullableEnumWpfControl), maxStatesPerComponent: 16);
+
+            Assert.DoesNotContain(machine.Axes, a => a.Name == nameof(ReadOnlyDpAndNullableEnumWpfControl.HasValue));
+            var toneAxis = Assert.Single(machine.Axes, a => a.Name == nameof(ReadOnlyDpAndNullableEnumWpfControl.OptionalTone));
+            Assert.Null(toneAxis.Values[0]);
+            Assert.Null(machine.States[0].Assignments[nameof(ReadOnlyDpAndNullableEnumWpfControl.OptionalTone)]);
+
+            return LibraryModelTestRunner.RunForTypes(
+                libraryName: "WpfReadOnlyAndNullableTest",
+                assemblyName: typeof(ReadOnlyDpAndNullableEnumWpfControl).Assembly.GetName().Name!,
+                framework: "WPF",
+                candidateTypes: [typeof(ReadOnlyDpAndNullableEnumWpfControl)],
+                baseControlType: typeof(FrameworkElement),
+                renderState: (instance, _, sceneId) => engine.RenderElement("MBT", sceneId, (FrameworkElement)instance, options, _tempDir),
+                testOptions: new ModelTestOptions(
+                    MaxStatesPerComponent: 8,
+                    CheckPropertyConformance: true,
+                    CheckRoundTripVisualInvariance: true,
+                    MaxRoundTripChecksPerComponent: 3,
+                    CheckCommutativity: false));
+        });
+
+        Assert.Equal(0, report.OracleViolationCount);
+        var comp = Assert.Single(report.Components);
+        Assert.Equal(comp.RoundTripChecksTotal, comp.RoundTripChecksPassed);
+        Assert.True(comp.RoundTripChecksTotal >= 2);
+    }
+
+    [Fact]
+    public void WpfEngine_BrokenDecoratorReturningNullVisualChild_DoesNotCrashRenderElement()
+    {
+        var options = HeadlessRenderOptions.ForWpf(240, 120, 1.0, TargetTheme.Light).InCiHashMode();
+
+        var art = StaThreadRunner.Run(() =>
+        {
+            using var engine = new HeadlessWpfEngine();
+            var broken = new BrokenNullChildDecorator { Width = 100, Height = 40 };
+            return engine.RenderElement("MBT", "BrokenNullChild", broken, options, _tempDir);
+        });
+
+        Assert.False(string.IsNullOrEmpty(art.PixelSha256));
+        Assert.True(art.NodeCount > 0);
+    }
+
+    [Fact]
+    public void TransitionOrdering_MinimizesRedundantSeeks_AndRespectsMaxTransitionsCap()
+    {
+        var machine = ComponentStateMachineBuilder.Build(
+            typeof(TwoFlagCleanButton),
+            maxStatesPerComponent: int.MaxValue,
+            tryEveryInputInEveryState: true);
+
+        // Greedy Euler/connected ordering: every consecutive edge starts where the previous ended!
+        int jumps = 0;
+        for (int i = 1; i < machine.Transitions.Count; i++)
+        {
+            if (machine.Transitions[i].FromStateId != machine.Transitions[i - 1].ToStateId)
+                jumps++;
+        }
+        Assert.Equal(0, jumps);
+
+        var opts = new ModelTestOptions(MaxStatesPerComponent: 12, MaxTransitionsPerComponent: 4);
+        Assert.Equal(4, opts.MaxTransitionsPerComponent);
+    }
+
+    [Fact]
+    public void MauiEngine_FocusAndDisplayDensityRequests_CompleteWithoutThrowing()
+    {
+        using var engine = new HeadlessMauiEngine();
+        var options = HeadlessRenderOptions.ForMaui(PlatformProfileKind.MauiAndroid, 240, 100, 1.0, TargetTheme.Light)
+            .InCiHashMode();
+        engine.ConfigureEnvironment(options);
+
+        var entry = new Microsoft.Maui.Controls.Entry { Text = "Hello", WidthRequest = 200, HeightRequest = 40 };
+        _ = engine.RenderView("MBT", "FocusInit", entry, options, _tempDir);
+
+        // VisualElement.Focus() invokes Handler.Invoke("Focus", FocusRequest) and reads FocusRequest.Result
+        bool focused = entry.Focus();
+        Assert.True(focused);
+
+        var densityReq = new Microsoft.Maui.DisplayDensityRequest();
+        entry.Handler!.Invoke("DisplayDensity", densityReq);
+        Assert.True(densityReq.Result > 0f);
+    }
+
+    [Fact]
+    public void MauiEngine_DrawableMutatingClipDuringDraw_ConvergesOnFirstRender()
+    {
+        using var engine = new HeadlessMauiEngine();
+        var options = HeadlessRenderOptions.ForMaui(PlatformProfileKind.MauiAndroid, 260, 120, 1.0, TargetTheme.Light)
+            .InCiHashMode();
+        engine.ConfigureEnvironment(options);
+
+        var view = new SelfClippingDrawableView { WidthRequest = 200, HeightRequest = 60 };
+        var r1 = engine.RenderView("MBT", "ClipDraw1", view, options, _tempDir);
+        var r2 = engine.RenderView("MBT", "ClipDraw2", view, options, _tempDir);
+
+        Assert.Equal(r1.PixelSha256, r2.PixelSha256);
+    }
+
+    [Fact]
+    public void MauiEngine_AnimationManager_DoesNotStarveAfterManyLiveTransitions()
+    {
+        using var engine = new HeadlessMauiEngine();
+        var options = HeadlessRenderOptions.ForMaui(PlatformProfileKind.MauiAndroid, 240, 100, 1.0, TargetTheme.Light)
+            .InCiHashMode() with { VirtualAnimationFrames = 16 };
+        engine.ConfigureEnvironment(options);
+
+        var box = new Microsoft.Maui.Controls.BoxView
+        {
+            Color = Microsoft.Maui.Graphics.Colors.DodgerBlue,
+            WidthRequest = 120,
+            HeightRequest = 40,
+            Opacity = 1.0
+        };
+        var baseline = engine.RenderView("MBT", "AnimInit", box, options, _tempDir);
+
+        // Run 20 sequential 500ms animations (>600 cumulative ticks at 60fps) on the SAME live mounted instance
+        for (int i = 0; i < 20; i++)
+        {
+            double target = (i % 2 == 0) ? 0.25 : 1.0;
+            var anim = new Microsoft.Maui.Controls.Animation(v => box.Opacity = v, box.Opacity, target);
+            anim.Commit(box, "Fade", length: 500);
+            _ = engine.RenderView("MBT", $"AnimStep{i}", box, options, _tempDir);
+            Assert.Equal(target, box.Opacity, precision: 2);
+        }
+
+        var finalRender = engine.RenderView("MBT", "AnimFinal", box, options, _tempDir);
+        Assert.Equal(baseline.PixelSha256, finalRender.PixelSha256);
+    }
+
+    [Fact]
+    public void WpfEngine_WarmReusedWindow_PreservesMountedElementAcrossConsecutiveRenders()
+    {
+        var options = HeadlessRenderOptions.ForWpf(260, 120, 1.0, TargetTheme.Light).InCiHashMode();
+
+        var (loadedCount, unloadedCount, stayedLoaded) = StaThreadRunner.Run(() =>
+        {
+            using var engine = new HeadlessWpfEngine();
+            int loaded = 0;
+            int unloaded = 0;
+            var border = new System.Windows.Controls.Border
+            {
+                Width = 120,
+                Height = 40,
+                Background = System.Windows.Media.Brushes.SteelBlue
+            };
+            border.Loaded += (_, _) => loaded++;
+            border.Unloaded += (_, _) => unloaded++;
+
+            _ = engine.RenderElement("MBT", "WpfMount1", border, options, _tempDir);
+            bool stayedAttached = border.Parent is not null;
+            border.Background = System.Windows.Media.Brushes.Crimson;
+            _ = engine.RenderElement("MBT", "WpfMount2", border, options, _tempDir);
+            stayedAttached &= border.Parent is not null;
+            border.Background = System.Windows.Media.Brushes.SteelBlue;
+            _ = engine.RenderElement("MBT", "WpfMount3", border, options, _tempDir);
+            return (loaded, unloaded, stayedAttached);
+        });
+
+        Assert.Equal(1, loadedCount);
+        Assert.Equal(0, unloadedCount);
+        Assert.True(stayedLoaded);
+    }
+
+    [Fact]
+    public void WpfEngine_StoryboardAnimation_SettlesDeterministicallyViaVirtualClock()
+    {
+        var options = HeadlessRenderOptions.ForWpf(260, 120, 1.0, TargetTheme.Light).InCiHashMode();
+
+        var (sha0, opMid, opBack, shaBack) = StaThreadRunner.Run(() =>
+        {
+            using var engine = new HeadlessWpfEngine();
+            var border = new System.Windows.Controls.Border
+            {
+                Width = 120,
+                Height = 40,
+                Background = System.Windows.Media.Brushes.DodgerBlue,
+                Opacity = 1.0
+            };
+
+            var r0 = engine.RenderElement("MBT", "WpfAnim0", border, options, _tempDir);
+
+            border.BeginAnimation(
+                System.Windows.UIElement.OpacityProperty,
+                new System.Windows.Media.Animation.DoubleAnimation(0.2, TimeSpan.FromMilliseconds(500)));
+            _ = engine.RenderElement("MBT", "WpfAnimMid", border, options, _tempDir);
+            double midOpacity = border.Opacity;
+
+            border.BeginAnimation(
+                System.Windows.UIElement.OpacityProperty,
+                new System.Windows.Media.Animation.DoubleAnimation(1.0, TimeSpan.FromMilliseconds(500)));
+            var rBack = engine.RenderElement("MBT", "WpfAnimBack", border, options, _tempDir);
+            double backOpacity = border.Opacity;
+
+            return (r0.PixelSha256, midOpacity, backOpacity, rBack.PixelSha256);
+        });
+
+        Assert.Equal(0.2, opMid, precision: 2);
+        Assert.Equal(1.0, opBack, precision: 2);
+        Assert.Equal(sha0, shaBack);
+    }
+}
+
+public sealed class ReadOnlyDpAndNullableEnumWpfControl : System.Windows.Controls.Border
+{
+    private static readonly DependencyPropertyKey HasValuePropertyKey = DependencyProperty.RegisterReadOnly(
+        nameof(HasValue), typeof(bool), typeof(ReadOnlyDpAndNullableEnumWpfControl), new PropertyMetadata(false));
+
+    public static readonly DependencyProperty HasValueProperty = HasValuePropertyKey.DependencyProperty;
+
+    // Matches HandyControl.ImageSelector pattern: public setter attempting SetValue on read-only DP!
+    public bool HasValue
+    {
+        get => (bool)GetValue(HasValueProperty);
+        set => SetValue(HasValueProperty, value);
+    }
+
+    public static readonly DependencyProperty OptionalToneProperty = DependencyProperty.Register(
+        nameof(OptionalTone), typeof(DemoTone?), typeof(ReadOnlyDpAndNullableEnumWpfControl),
+        new FrameworkPropertyMetadata(null, OnOptionalToneChanged));
+
+    public DemoTone? OptionalTone
+    {
+        get => (DemoTone?)GetValue(OptionalToneProperty);
+        set => SetValue(OptionalToneProperty, value);
+    }
+
+    public ReadOnlyDpAndNullableEnumWpfControl()
+    {
+        Width = 120;
+        Height = 40;
+        Background = System.Windows.Media.Brushes.Black;
+    }
+
+    private static void OnOptionalToneChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
+    {
+        if (d is ReadOnlyDpAndNullableEnumWpfControl ctrl)
+        {
+            ctrl.Background = (DemoTone?)e.NewValue switch
+            {
+                null => System.Windows.Media.Brushes.Black,
+                DemoTone.Primary => System.Windows.Media.Brushes.DodgerBlue,
+                DemoTone.Secondary => System.Windows.Media.Brushes.LightGray,
+                _ => System.Windows.Media.Brushes.Crimson
+            };
+        }
+    }
+}
+
+public sealed class BrokenNullChildDecorator : System.Windows.Controls.Decorator
+{
+    protected override int VisualChildrenCount => 1;
+    protected override System.Windows.Media.Visual GetVisualChild(int index) => Child!;
 }
 
 public sealed class ThrowingSetterButton : Microsoft.Maui.Controls.Button
@@ -802,4 +1095,19 @@ public sealed class RangeAnchoredControl : Microsoft.Maui.Controls.View
 public sealed class ThrowingCtorMauiControl : Microsoft.Maui.Controls.View
 {
     public ThrowingCtorMauiControl() => throw new InvalidOperationException("Simulated ctor failure");
+}
+
+public sealed class SelfClippingDrawableView : Microsoft.Maui.Controls.ContentView, Microsoft.Maui.Graphics.IDrawable
+{
+    public void Draw(Microsoft.Maui.Graphics.ICanvas canvas, Microsoft.Maui.Graphics.RectF dirtyRect)
+    {
+        if (Clip is null && dirtyRect.Width > 0 && dirtyRect.Height > 0)
+        {
+            Clip = new Microsoft.Maui.Controls.Shapes.RoundRectangleGeometry(
+                new Microsoft.Maui.CornerRadius(16),
+                new Microsoft.Maui.Graphics.Rect(0, 0, dirtyRect.Width, dirtyRect.Height));
+        }
+        canvas.FillColor = Microsoft.Maui.Graphics.Colors.MediumPurple;
+        canvas.FillRectangle(dirtyRect);
+    }
 }

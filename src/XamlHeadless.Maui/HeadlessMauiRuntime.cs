@@ -76,7 +76,7 @@ internal sealed class HeadlessDispatcherProvider : IDispatcherProvider
 /// </summary>
 internal sealed class HeadlessAnimationManager : IAnimationManager
 {
-    private const int MaxTotalTicksPerContext = 600;
+    private const int MaxTicksPerCall = 300;
     private readonly List<Microsoft.Maui.Animations.Animation> _animations = [];
     private bool _isStepping;
     public double SpeedModifier { get; set; } = 1.0;
@@ -87,8 +87,6 @@ internal sealed class HeadlessAnimationManager : IAnimationManager
 
     public void Add(Microsoft.Maui.Animations.Animation animation)
     {
-        if (TotalTicksExecuted >= MaxTotalTicksPerContext)
-            return;
         if (!_animations.Contains(animation))
             _animations.Add(animation);
         if (!_isStepping)
@@ -102,7 +100,7 @@ internal sealed class HeadlessAnimationManager : IAnimationManager
 
     public int StepVirtualTime(double totalMilliseconds = 1500.0, double dtMilliseconds = 16.6667)
     {
-        if (_animations.Count == 0 || _isStepping || TotalTicksExecuted >= MaxTotalTicksPerContext)
+        if (_animations.Count == 0 || _isStepping)
             return 0;
 
         _isStepping = true;
@@ -110,12 +108,12 @@ internal sealed class HeadlessAnimationManager : IAnimationManager
         try
         {
             int steps = Math.Max(1, (int)Math.Ceiling(totalMilliseconds / dtMilliseconds));
-            for (int s = 0; s < steps && _animations.Count > 0 && TotalTicksExecuted < MaxTotalTicksPerContext; s++)
+            for (int s = 0; s < steps && _animations.Count > 0 && executed < MaxTicksPerCall; s++)
             {
                 var snapshot = _animations.ToArray();
                 foreach (var anim in snapshot)
                 {
-                    if (TotalTicksExecuted >= MaxTotalTicksPerContext)
+                    if (executed >= MaxTicksPerCall)
                         break;
 
                     if (anim.HasFinished)
@@ -214,8 +212,26 @@ public sealed class HeadlessViewHandler : IViewHandler
             node.VirtualView = view;
     }
 
-    public void UpdateValue(string property) { }
-    public void Invoke(string command, object? args = null) { }
+    public void UpdateValue(string property)
+    {
+        _context.NotifyVisualMutation();
+    }
+
+    public void Invoke(string command, object? args = null)
+    {
+        if (args is FocusRequest focusRequest)
+        {
+            focusRequest.TrySetResult(true);
+        }
+        else if (args is DisplayDensityRequest densityRequest)
+        {
+            densityRequest.TrySetResult((float)_context.Profile.DefaultDpiScale);
+        }
+        else if (string.Equals(command, "Invalidate", StringComparison.Ordinal))
+        {
+            _context.NotifyVisualMutation();
+        }
+    }
 
     public void DisconnectHandler()
     {
@@ -767,6 +783,8 @@ public sealed class HeadlessMauiContext : IMauiContext
     public IMauiHandlersFactory Handlers { get; }
     internal HeadlessAnimationManager Animations { get; }
     public int TotalAnimationTicks => Animations.TotalTicksExecuted;
+    public int VisualMutationVersion { get; private set; }
+    internal void NotifyVisualMutation() => VisualMutationVersion++;
 
     public HeadlessMauiContext(MauiPlatformProfile profile, HeadlessFontRegistry fonts)
     {

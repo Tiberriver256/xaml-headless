@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.IO;
+using System.Reflection;
 using System.Security.Cryptography;
 using System.Windows;
 using System.Windows.Controls;
@@ -20,6 +21,7 @@ namespace XamlHeadless.Wpf;
 /// Features:
 ///   - Global Win32 P/Invoke shim (user32, dwmapi, uxtheme, gdi32, shcore, ntdll, kernel32)
 ///   - Warm reusable headless Window hosting + DWM Mica/Acrylic backdrop compositing
+///   - Deterministic virtual-time WPF TimeManager clock for Storyboards & VisualTransitions
 ///   - Open Popup overlay compositing (ComboBox dropdowns, PopupBox, Menus, ToolTips)
 ///   - Phase-level timing & allocation telemetry, zero-copy Skia PNG encoding, and LayoutNode JSON export
 /// </summary>
@@ -29,6 +31,27 @@ public sealed class HeadlessWpfEngine : IDisposable
     private static HeadlessPlatform? _headless;
     private static readonly object InitLock = new();
 
+    private static readonly MethodInfo? MediaContextFromMethod =
+        typeof(Visual).Assembly.GetType("System.Windows.Media.MediaContext")
+            ?.GetMethod("From", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public, [typeof(Dispatcher)]);
+    private static readonly PropertyInfo? MediaContextTimeManagerProp =
+        typeof(Visual).Assembly.GetType("System.Windows.Media.MediaContext")
+            ?.GetProperty("TimeManager", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+    private static readonly Type? TimeManagerType =
+        typeof(Visual).Assembly.GetType("System.Windows.Media.Animation.TimeManager");
+    private static readonly PropertyInfo? TimeManagerClockProp =
+        TimeManagerType?.GetProperty("Clock", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+    private static readonly MethodInfo? TimeManagerGetNextTickNeededMethod =
+        TimeManagerType?.GetMethod("GetNextTickNeeded", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public, Type.EmptyTypes);
+    private static readonly MethodInfo? TimeManagerTickMethod =
+        TimeManagerType?.GetMethod("Tick", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public, Type.EmptyTypes);
+    private static readonly MethodInfo? TimeManagerCleanupClocksMethod =
+        TimeManagerType?.GetMethod("CleanupClocks", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public, Type.EmptyTypes);
+    private static readonly Type? TestTimingClockType =
+        typeof(Visual).Assembly.GetType("System.Windows.Media.Animation.TimeManager+TestTimingClock");
+    private static readonly PropertyInfo? TestClockCurrentTimeProp =
+        TestTimingClockType?.GetProperty("CurrentTime", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+
     private Window? _warmWindow;
     private Border? _warmRootBorder;
     private RenderTargetBitmap? _pooledRtb;
@@ -36,6 +59,9 @@ public sealed class HeadlessWpfEngine : IDisposable
     private int _pooledRtbH;
     private double _pooledRtbDpi;
     private byte[]? _pixelScratch;
+    private object? _timeManager;
+    private object? _virtualClock;
+    private TimeSpan _virtualClockTime = TimeSpan.FromSeconds(1);
 
     public HeadlessWpfEngine()
     {
@@ -46,6 +72,8 @@ public sealed class HeadlessWpfEngine : IDisposable
 
     public void Dispose()
     {
+        if (_warmRootBorder is not null)
+            _warmRootBorder.Child = null;
         if (_warmWindow is not null)
         {
             _warmWindow.Close();
@@ -84,6 +112,8 @@ public sealed class HeadlessWpfEngine : IDisposable
 
     public void LoadResourceDictionaries(IEnumerable<ResourceDictionary> dictionaries)
     {
+        if (_warmRootBorder is not null)
+            _warmRootBorder.Child = null;
         var app = EnsureApplication();
         app.Resources.MergedDictionaries.Clear();
         app.Resources.Clear();
@@ -171,6 +201,7 @@ public sealed class HeadlessWpfEngine : IDisposable
         Window window;
         Border rootContainer;
         bool ephemeralWindow = !reuseHostWindow;
+        bool wasAlreadyMounted = false;
         if (reuseHostWindow)
         {
             if (_warmWindow is null || _warmRootBorder is null)
@@ -200,7 +231,16 @@ public sealed class HeadlessWpfEngine : IDisposable
                 _warmRootBorder.Height = options.Height;
                 _warmRootBorder.Background = bgBrush;
                 _warmRootBorder.CornerRadius = new CornerRadius(0);
-                _warmRootBorder.Child = content;
+                if (ReferenceEquals(_warmRootBorder.Child, content))
+                {
+                    wasAlreadyMounted = true;
+                }
+                else
+                {
+                    _warmRootBorder.Child = null;
+                    CleanupOrphanedClocks();
+                    _warmRootBorder.Child = content;
+                }
                 _warmWindow.Width = options.Width;
                 _warmWindow.Height = options.Height;
                 _warmWindow.Background = bgBrush;
@@ -210,6 +250,9 @@ public sealed class HeadlessWpfEngine : IDisposable
         }
         else
         {
+            if (_warmRootBorder is not null && ReferenceEquals(_warmRootBorder.Child, content))
+                _warmRootBorder.Child = null;
+
             rootContainer = new Border
             {
                 Width = options.Width,
@@ -231,82 +274,100 @@ public sealed class HeadlessWpfEngine : IDisposable
         }
         double setupMs = phaseSw.Elapsed.TotalMilliseconds;
 
-        // Layout + Dispatcher settle
-        phaseSw.Restart();
-        PumpDispatcher();
-        var size = new Size(options.Width, options.Height);
-        rootContainer.Measure(size);
-        rootContainer.Arrange(new Rect(new Point(0, 0), size));
-        rootContainer.UpdateLayout();
-        PumpDispatcher();
-
-        // Check if library invoked DwmSetWindowAttribute / SetWindowCompositionAttribute for Mica/Acrylic backdrop
-        var win32State = Win32HeadlessShim.GetState();
-        if (win32State.DwmBackdropType is 2 or 3 or 4)
-        {
-            rootContainer.Background = CreateDwmBackdropBrush(win32State.DwmBackdropType, options.Theme == TargetTheme.Dark);
-            if (win32State.DwmCornerPreference is 2 or 3)
-                rootContainer.CornerRadius = new CornerRadius(win32State.DwmCornerPreference == 3 ? 4 : 8);
-            rootContainer.UpdateLayout();
-        }
-        double layoutMs = phaseSw.Elapsed.TotalMilliseconds;
-
-        // Rasterization via MILCore synchronous RenderTargetBitmap (pooled when dimensions match)
-        phaseSw.Restart();
-        int pixelWidth = (int)Math.Round(options.Width * options.DpiScale);
-        int pixelHeight = (int)Math.Round(options.Height * options.DpiScale);
-        double dpi = 96.0 * options.DpiScale;
-
-        var rtb = GetOrCreateRtb(pixelWidth, pixelHeight, dpi);
-        rtb.Render(rootContainer);
-
-        int stride = pixelWidth * 4;
-        int byteCount = stride * pixelHeight;
-        if (_pixelScratch is null || _pixelScratch.Length < byteCount)
-            _pixelScratch = new byte[byteCount];
-        rtb.CopyPixels(_pixelScratch, stride, 0);
-
-        // Composite any open WPF Popups (ComboBox dropdowns, PopupBox, Menus, ToolTips, Flyouts)
-        var openPopups = FindOpenPopups(rootContainer);
-        if (openPopups.Count > 0)
-            CompositeOpenPopups(_pixelScratch, pixelWidth, pixelHeight, stride, options.DpiScale, rootContainer, openPopups);
-
-        double paintMs = phaseSw.Elapsed.TotalMilliseconds;
-
-        // Pixel SHA-256 + PNG encode
-        phaseSw.Restart();
+        double layoutMs, animMs, paintMs, pngMs, jsonMs;
+        int pixelWidth, pixelHeight;
         string pngPath = string.Empty;
         string jsonPath = string.Empty;
-        if (options.WritePng || options.WriteLayoutJson)
+        string pixelHash;
+        LayoutNode layoutTree;
+
+        try
         {
-            Directory.CreateDirectory(outputDirectory);
-            string themeTag = options.Theme == TargetTheme.Dark ? "dark" : "light";
-            string safeName = SanitizeFileName($"{designSystem}_{sceneName}_{themeTag}");
-            pngPath = Path.Combine(outputDirectory, $"{safeName}.png");
-            jsonPath = Path.Combine(outputDirectory, $"{safeName}.layout.json");
-        }
-
-        string pixelHash = ComputeSha256Hex16(_pixelScratch.AsSpan(0, byteCount));
-
-        if (options.WritePng)
-            EncodePbgra32ToPng(_pixelScratch, pixelWidth, pixelHeight, stride, pngPath);
-        double pngMs = phaseSw.Elapsed.TotalMilliseconds;
-
-        // Layout JSON extraction
-        phaseSw.Restart();
-        var layoutTree = ExtractLayoutTree(rootContainer, rootContainer);
-        if (options.WriteLayoutJson)
-            ArtifactSerializer.WriteLayoutJson(jsonPath, layoutTree);
-        double jsonMs = phaseSw.Elapsed.TotalMilliseconds;
-
-        if (ephemeralWindow)
-        {
-            window.Close();
+            // Layout + Dispatcher settle
+            phaseSw.Restart();
+            if (!wasAlreadyMounted)
+                PumpDispatcher();
+            var size = new Size(options.Width, options.Height);
+            rootContainer.Measure(size);
+            rootContainer.Arrange(new Rect(new Point(0, 0), size));
+            rootContainer.UpdateLayout();
             PumpDispatcher();
+
+            // Check if library invoked DwmSetWindowAttribute / SetWindowCompositionAttribute for Mica/Acrylic backdrop
+            var win32State = Win32HeadlessShim.GetState();
+            if (win32State.DwmBackdropType is 2 or 3 or 4)
+            {
+                rootContainer.Background = CreateDwmBackdropBrush(win32State.DwmBackdropType, options.Theme == TargetTheme.Dark);
+                if (win32State.DwmCornerPreference is 2 or 3)
+                    rootContainer.CornerRadius = new CornerRadius(win32State.DwmCornerPreference == 3 ? 4 : 8);
+                rootContainer.UpdateLayout();
+            }
+            layoutMs = phaseSw.Elapsed.TotalMilliseconds;
+
+            // Deterministic virtual-time Storyboard / VisualTransition settle
+            phaseSw.Restart();
+            SettleWpfAnimations(rootContainer, options.VirtualAnimationFrames);
+            animMs = phaseSw.Elapsed.TotalMilliseconds;
+
+            // Rasterization via MILCore synchronous RenderTargetBitmap (pooled when dimensions match)
+            phaseSw.Restart();
+            pixelWidth = (int)Math.Round(options.Width * options.DpiScale);
+            pixelHeight = (int)Math.Round(options.Height * options.DpiScale);
+            double dpi = 96.0 * options.DpiScale;
+
+            var rtb = GetOrCreateRtb(pixelWidth, pixelHeight, dpi);
+            rtb.Render(rootContainer);
+
+            int stride = pixelWidth * 4;
+            int byteCount = stride * pixelHeight;
+            if (_pixelScratch is null || _pixelScratch.Length < byteCount)
+                _pixelScratch = new byte[byteCount];
+            rtb.CopyPixels(_pixelScratch, stride, 0);
+
+            // Composite any open WPF Popups (ComboBox dropdowns, PopupBox, Menus, ToolTips, Flyouts)
+            var openPopups = FindOpenPopups(rootContainer);
+            if (openPopups.Count > 0)
+                CompositeOpenPopups(_pixelScratch, pixelWidth, pixelHeight, stride, options.DpiScale, rootContainer, openPopups);
+
+            paintMs = phaseSw.Elapsed.TotalMilliseconds;
+
+            // Pixel SHA-256 + PNG encode
+            phaseSw.Restart();
+            if (options.WritePng || options.WriteLayoutJson)
+            {
+                Directory.CreateDirectory(outputDirectory);
+                string themeTag = options.Theme == TargetTheme.Dark ? "dark" : "light";
+                string safeName = SanitizeFileName($"{designSystem}_{sceneName}_{themeTag}");
+                pngPath = Path.Combine(outputDirectory, $"{safeName}.png");
+                jsonPath = Path.Combine(outputDirectory, $"{safeName}.layout.json");
+            }
+
+            pixelHash = ComputeSha256Hex16(_pixelScratch.AsSpan(0, byteCount));
+
+            if (options.WritePng)
+                EncodePbgra32ToPng(_pixelScratch, pixelWidth, pixelHeight, stride, pngPath);
+            pngMs = phaseSw.Elapsed.TotalMilliseconds;
+
+            // Layout JSON extraction
+            phaseSw.Restart();
+            layoutTree = ExtractLayoutTree(rootContainer, rootContainer);
+            if (options.WriteLayoutJson)
+                ArtifactSerializer.WriteLayoutJson(jsonPath, layoutTree);
+            jsonMs = phaseSw.Elapsed.TotalMilliseconds;
         }
-        else
+        catch
         {
-            rootContainer.Child = null;
+            if (!ephemeralWindow)
+                rootContainer.Child = null;
+            throw;
+        }
+        finally
+        {
+            if (ephemeralWindow)
+            {
+                window.Close();
+                PumpDispatcher();
+            }
         }
 
         totalSw.Stop();
@@ -315,7 +376,7 @@ public sealed class HeadlessWpfEngine : IDisposable
         var timings = new RenderPhaseTimings(
             SetupMs: Math.Round(setupMs, 2),
             LayoutMs: Math.Round(layoutMs, 2),
-            AnimationSettleMs: 0,
+            AnimationSettleMs: Math.Round(animMs, 2),
             PaintMs: Math.Round(paintMs, 2),
             PngEncodeMs: Math.Round(pngMs, 2),
             LayoutJsonMs: Math.Round(jsonMs, 2),
@@ -350,6 +411,82 @@ public sealed class HeadlessWpfEngine : IDisposable
         HeadlessRenderOptions options,
         string outputDirectory)
         => RenderElementWithTree(designSystem, sceneName, content, options, outputDirectory).Artifact;
+
+    private static readonly MethodInfo? TimeManagerStopMethod =
+        TimeManagerType?.GetMethod("Stop", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public, Type.EmptyTypes);
+    private static readonly MethodInfo? TimeManagerStartMethod =
+        TimeManagerType?.GetMethod("Start", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public, Type.EmptyTypes);
+    private static readonly MethodInfo? TimeManagerRaiseEventsMethod =
+        TimeManagerType?.GetMethod("RaiseEnqueuedEvents", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public, Type.EmptyTypes);
+
+    private void SettleWpfAnimations(FrameworkElement root, int virtualAnimationFrames)
+    {
+        if (virtualAnimationFrames <= 0
+            || MediaContextFromMethod is null
+            || MediaContextTimeManagerProp is null
+            || TimeManagerClockProp is null
+            || TimeManagerTickMethod is null
+            || TestTimingClockType is null
+            || TestClockCurrentTimeProp is null)
+            return;
+
+        if (_timeManager is null || _virtualClock is null)
+        {
+            var mc = MediaContextFromMethod.Invoke(null, [Dispatcher.CurrentDispatcher]);
+            if (mc is null) return;
+            var tm = MediaContextTimeManagerProp.GetValue(mc);
+            if (tm is null) return;
+
+            var existingClock = TimeManagerClockProp.GetValue(tm);
+            if (existingClock is not null && existingClock.GetType() == TestTimingClockType)
+            {
+                _virtualClock = existingClock;
+                if (TestClockCurrentTimeProp.GetValue(existingClock) is TimeSpan ts && ts > _virtualClockTime)
+                    _virtualClockTime = ts;
+            }
+            else
+            {
+                var clock = Activator.CreateInstance(TestTimingClockType, nonPublic: true);
+                if (clock is null) return;
+                TestClockCurrentTimeProp.SetValue(clock, _virtualClockTime);
+                TimeManagerStopMethod?.Invoke(tm, null);
+                TimeManagerClockProp.SetValue(tm, clock);
+                TimeManagerStartMethod?.Invoke(tm, null);
+                _virtualClock = clock;
+                TickTimeManager(tm);
+            }
+            _timeManager = tm;
+        }
+
+        // Tick 1: activate any newly queued Storyboards / VisualTransitions
+        _virtualClockTime += TimeSpan.FromMilliseconds(16);
+        TestClockCurrentTimeProp.SetValue(_virtualClock, _virtualClockTime);
+        TickTimeManager(_timeManager);
+
+        // Fast path: TimeManager.GetNextTickNeeded() returns negative (-1 ticks) when no animations need future ticks
+        if (TimeManagerGetNextTickNeededMethod?.Invoke(_timeManager, null) is TimeSpan nextTick && nextTick < TimeSpan.Zero)
+            return;
+
+        // Tick 2: settle finite animations through the configured virtual frame window
+        _virtualClockTime += TimeSpan.FromMilliseconds(virtualAnimationFrames * 16.6667);
+        TestClockCurrentTimeProp.SetValue(_virtualClock, _virtualClockTime);
+        TickTimeManager(_timeManager);
+
+        root.UpdateLayout();
+        PumpDispatcher();
+    }
+
+    private void CleanupOrphanedClocks()
+    {
+        if (_timeManager is not null)
+            TimeManagerCleanupClocksMethod?.Invoke(_timeManager, null);
+    }
+
+    private static void TickTimeManager(object timeManager)
+    {
+        TimeManagerTickMethod?.Invoke(timeManager, null);
+        TimeManagerRaiseEventsMethod?.Invoke(timeManager, null);
+    }
 
     private static void PumpDispatcher()
     {
@@ -435,10 +572,11 @@ public sealed class HeadlessWpfEngine : IDisposable
         for (int i = 0; i < count; i++)
         {
             var child = VisualTreeHelper.GetChild(element, i);
-            children.Add(ExtractLayoutTree(child, rootVisual));
+            if (child is not null)
+                children.Add(ExtractLayoutTree(child, rootVisual));
         }
 
-        bool isLeaf = count == 0;
+        bool isLeaf = children.Count == 0;
         return new LayoutNode
         {
             Type = element.GetType().Name,
@@ -512,6 +650,10 @@ public sealed class HeadlessWpfEngine : IDisposable
         double layoutMs = phaseSw.Elapsed.TotalMilliseconds;
 
         phaseSw.Restart();
+        SettleWpfAnimations(window, options.VirtualAnimationFrames);
+        double animMs = phaseSw.Elapsed.TotalMilliseconds;
+
+        phaseSw.Restart();
         int pixelWidth = (int)Math.Round(options.Width * options.DpiScale);
         int pixelHeight = (int)Math.Round(options.Height * options.DpiScale);
         double dpi = 96.0 * options.DpiScale;
@@ -561,7 +703,7 @@ public sealed class HeadlessWpfEngine : IDisposable
         var timings = new RenderPhaseTimings(
             SetupMs: Math.Round(setupMs, 2),
             LayoutMs: Math.Round(layoutMs, 2),
-            AnimationSettleMs: 0,
+            AnimationSettleMs: Math.Round(animMs, 2),
             PaintMs: Math.Round(paintMs, 2),
             PngEncodeMs: Math.Round(pngMs, 2),
             LayoutJsonMs: Math.Round(jsonMs, 2),
@@ -619,7 +761,7 @@ public sealed class HeadlessWpfEngine : IDisposable
 
         void Walk(DependencyObject node)
         {
-            if (!visited.Add(node)) return;
+            if (node is null || !visited.Add(node)) return;
             if (node is Popup p && p.IsOpen && p.Child is FrameworkElement)
                 popups.Add(p);
 
@@ -627,7 +769,11 @@ public sealed class HeadlessWpfEngine : IDisposable
             {
                 int vCount = VisualTreeHelper.GetChildrenCount(node);
                 for (int i = 0; i < vCount; i++)
-                    Walk(VisualTreeHelper.GetChild(node, i));
+                {
+                    var child = VisualTreeHelper.GetChild(node, i);
+                    if (child is not null)
+                        Walk(child);
+                }
             }
 
             foreach (var logicalChild in LogicalTreeHelper.GetChildren(node))

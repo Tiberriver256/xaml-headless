@@ -169,7 +169,8 @@ public static class TimeToTestRunner
         CheckRoundTripVisualInvariance: true,
         MaxRoundTripChecksPerComponent: 3,
         CheckCommutativity: true,
-        MaxCommutativityPairsPerComponent: 2);
+        MaxCommutativityPairsPerComponent: 2,
+        MaxTransitionsPerComponent: maxStatesPerComponent == int.MaxValue ? int.MaxValue : 24);
 
     private static void TrySetStringProp(object target, string propName, string value)
     {

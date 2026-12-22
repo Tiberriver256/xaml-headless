@@ -212,15 +212,15 @@ public sealed class HeadlessMauiEngine : IDisposable
         // Animation & async-void settle pass (e.g., UraniumUI InputField's await Task.Delay(100) + AlohaKit FadeTo)
         phaseSw.Restart();
         int animTicksBefore = context.TotalAnimationTicks;
-        NotifyLoadedRecursive(page);
+        bool anyLoaded = NotifyLoadedRecursive(page);
         if (options.SettleDelayMs > 0)
             Thread.Sleep(options.SettleDelayMs);
         if (options.VirtualAnimationFrames > 0)
             context.AdvanceVirtualFrames(options.VirtualAnimationFrames);
         double animMs = phaseSw.Elapsed.TotalMilliseconds;
 
-        // Re-layout settle pass only when wall-clock settle or new virtual animations actually ran
-        if (options.SettleDelayMs > 0 || context.TotalAnimationTicks > animTicksBefore)
+        // Re-layout settle pass when any view newly fired Loaded, wall-clock settle ran, or animations ticked
+        if (anyLoaded || options.SettleDelayMs > 0 || context.TotalAnimationTicks > animTicksBefore)
         {
             phaseSw.Restart();
             HeadlessViewHandler.EnsureHandlerTree(page, context);
@@ -241,9 +241,22 @@ public sealed class HeadlessMauiEngine : IDisposable
         canvas.Clear(SkiaMauiPainter.ToSKColor(bgColor));
         canvas.Scale((float)options.DpiScale, (float)options.DpiScale);
 
+        int mutBeforePaint = context.VisualMutationVersion;
+        int animBeforePaint = context.TotalAnimationTicks;
         using (var painter = new SkiaMauiPainter(context, options.Theme))
         {
             painter.PaintView(canvas, page);
+        }
+        if (context.VisualMutationVersion != mutBeforePaint || context.TotalAnimationTicks != animBeforePaint)
+        {
+            if (options.VirtualAnimationFrames > 0)
+                context.AdvanceVirtualFrames(options.VirtualAnimationFrames);
+            HeadlessViewHandler.EnsureHandlerTree(page, context);
+            ((IView)page).Measure(rootSize.Width, rootSize.Height);
+            ((IView)page).Arrange(new Rect(0, 0, rootSize.Width, rootSize.Height));
+            canvas.Clear(SkiaMauiPainter.ToSKColor(bgColor));
+            using var convergePainter = new SkiaMauiPainter(context, options.Theme);
+            convergePainter.PaintView(canvas, page);
         }
         canvas.Restore();
         double paintMs = phaseSw.Elapsed.TotalMilliseconds;
@@ -501,33 +514,38 @@ public sealed class HeadlessMauiEngine : IDisposable
     private static readonly MethodInfo? SendLoadedMethod =
         typeof(VisualElement).GetMethod("SendLoaded", BindingFlags.Instance | BindingFlags.NonPublic, binder: null, Type.EmptyTypes, modifiers: null);
 
-    private static void NotifyLoadedRecursive(IView view)
+    private static bool NotifyLoadedRecursive(IView view)
     {
+        bool anyLoaded = false;
         if (view is VisualElement ve && !ve.IsLoaded)
+        {
             SendLoadedMethod?.Invoke(ve, null);
+            anyLoaded = true;
+        }
 
         if (view is CollectionView cv && cv.Handler?.PlatformView is HeadlessPlatformNode { MaterializedItems: { Count: > 0 } items })
         {
             foreach (var item in items)
-                NotifyLoadedRecursive(item);
+                anyLoaded |= NotifyLoadedRecursive(item);
         }
         else if (view is Microsoft.Maui.ILayout layout)
         {
             for (int i = 0; i < layout.Count; i++)
-                NotifyLoadedRecursive(layout[i]);
+                anyLoaded |= NotifyLoadedRecursive(layout[i]);
         }
         else if (view is IContentView cv2 && cv2.PresentedContent is IView child)
         {
-            NotifyLoadedRecursive(child);
+            anyLoaded |= NotifyLoadedRecursive(child);
         }
         else if (view is IBorderView bv && bv.PresentedContent is IView bChild)
         {
-            NotifyLoadedRecursive(bChild);
+            anyLoaded |= NotifyLoadedRecursive(bChild);
         }
         else if (view is IScrollView sv && sv.PresentedContent is IView sChild)
         {
-            NotifyLoadedRecursive(sChild);
+            anyLoaded |= NotifyLoadedRecursive(sChild);
         }
+        return anyLoaded;
     }
 
     private static void SetStaticCurrent(Type essentialsType, object instance)
