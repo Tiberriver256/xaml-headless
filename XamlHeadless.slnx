@@ -1,0 +1,12 @@
+<Solution>
+  <Folder Name="/samples/">
+    <Project Path="samples/MauiShowcase/MauiShowcase.csproj" />
+    <Project Path="samples/WpfShowcase/WpfShowcase.csproj" />
+  </Folder>
+  <Folder Name="/src/">
+    <Project Path="src/XamlHeadless.Core/XamlHeadless.Core.csproj" />
+    <Project Path="src/XamlHeadless.Maui/XamlHeadless.Maui.csproj" />
+    <Project Path="src/XamlHeadless.Wpf/XamlHeadless.Wpf.csproj" />
+    <Project Path="src/XamlHeadless.Verification/XamlHeadless.Verification.csproj" />
+  </Folder>
+</Solution>

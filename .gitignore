@@ -1,0 +1,24 @@
+# .NET build outputs
+bin/
+obj/
+*.user
+*.suo
+*.cache
+.vs/
+.idea/
+.vscode/
+
+# Generated render outputs & verification scratch (curated screenshots live in docs/images/)
+output/
+*.layout.json
+*.diagnostics.json
+
+# Native intermediate artifacts
+*.o
+*.so
+*.dylib
+*.dll
+
+# OS files
+.DS_Store
+Thumbs.db

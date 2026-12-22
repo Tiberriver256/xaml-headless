@@ -1,0 +1,27 @@
+name: Build & Headless Verification
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  verify-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Install system fonts & gcc
+        run: sudo apt-get update && sudo apt-get install -y gcc fonts-liberation fonts-dejavu-core
+
+      - name: Build solution (Release, 0 warnings)
+        run: dotnet build XamlHeadless.slnx -c Release
+
+      - name: Run 30-test Conformance, 9-Library Fault-Attribution & Benchmarks
+        run: dotnet run --project src/XamlHeadless.Verification/XamlHeadless.Verification.csproj -c Release --no-build

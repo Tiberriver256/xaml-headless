@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../XamlHeadless.Core/XamlHeadless.Core.csproj" />
+    <PackageReference Include="IceTeaGroup.WPF-NT" Version="1.0.0-preview.10" />
+    <PackageReference Include="SkiaSharp" Version="4.159.0" />
+    <PackageReference Include="SkiaSharp.NativeAssets.Linux.NoDependencies" Version="4.159.0" />
+  </ItemGroup>
+
+  <Target Name="BuildWin32Shim" BeforeTargets="AssignTargetPaths" Condition="$([MSBuild]::IsOSPlatform('Linux'))">
+    <MakeDir Directories="$(IntermediateOutputPath)native" />
+    <Exec Command="gcc -shared -fPIC -O2 -Wall -Wextra &quot;$(MSBuildProjectDirectory)/Native/win32_headless_shim.c&quot; -o &quot;$(IntermediateOutputPath)native/libwin32headless.so&quot; -ldl -lpthread" />
+    <ItemGroup>
+      <None Include="$(IntermediateOutputPath)native/libwin32headless.so" CopyToOutputDirectory="PreserveNewest" Link="libwin32headless.so" />
+    </ItemGroup>
+  </Target>
+</Project>
