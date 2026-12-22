@@ -9,6 +9,7 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../XamlHeadless.Core/XamlHeadless.Core.csproj" />
+    <ProjectReference Include="../XamlHeadless.Diagnostics/XamlHeadless.Diagnostics.csproj" />
     <ProjectReference Include="../XamlHeadless.Wpf/XamlHeadless.Wpf.csproj" />
     <ProjectReference Include="../XamlHeadless.Maui/XamlHeadless.Maui.csproj" />
     <PackageReference Include="WPF-UI" Version="4.3.0" />

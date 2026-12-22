@@ -22,11 +22,24 @@ namespace XamlHeadless.Maui;
 ///   - CollectionView materialized items, Image (FontImageSource/FileImageSource/StreamImageSource),
 ///     Picker, DatePicker, TimePicker, SearchBar, Stepper, IndicatorView, Polygon/Polyline, and OS profiles
 /// </summary>
-public sealed class SkiaMauiPainter(HeadlessMauiContext context, TargetTheme theme)
+public sealed class SkiaMauiPainter(HeadlessMauiContext context, TargetTheme theme) : IDisposable
 {
     private readonly MauiPlatformProfile _profile = context.Profile;
     private readonly HeadlessFontRegistry _fonts = context.Fonts;
     private readonly bool _isDark = theme == TargetTheme.Dark;
+
+    private readonly SKPaint _fillPaint = new() { IsAntialias = true, Style = SKPaintStyle.Fill };
+    private readonly SKPaint _strokePaint = new() { IsAntialias = true, Style = SKPaintStyle.Stroke };
+    private readonly SKPaint _textPaint = new() { IsAntialias = true, Style = SKPaintStyle.Fill };
+    private readonly SKPaint _layerPaint = new();
+
+    public void Dispose()
+    {
+        _fillPaint.Dispose();
+        _strokePaint.Dispose();
+        _textPaint.Dispose();
+        _layerPaint.Dispose();
+    }
 
 #pragma warning disable CS0618
     public static string ClassifyPainterCategory(IView view) => view switch
@@ -115,8 +128,8 @@ public sealed class SkiaMauiPainter(HeadlessMauiContext context, TargetTheme the
                     return;
                 if (opacity < 0.999)
                 {
-                    using var layerPaint = new SKPaint { Color = SKColors.White.WithAlpha((byte)Math.Clamp(opacity * 255, 0, 255)) };
-                    canvas.SaveLayer(layerPaint);
+                    _layerPaint.Color = SKColors.White.WithAlpha((byte)Math.Clamp(opacity * 255, 0, 255));
+                    canvas.SaveLayer(_layerPaint);
                 }
             }
 
@@ -767,18 +780,18 @@ public sealed class SkiaMauiPainter(HeadlessMauiContext context, TargetTheme the
 
                 if (span.BackgroundColor is not null && span.BackgroundColor != Colors.Transparent)
                 {
-                    using var bgP = new SKPaint { Color = ToSKColor(span.BackgroundColor), IsAntialias = true };
-                    canvas.DrawRect(new SKRect(curX, curY, curX + w, curY + maxLineH), bgP);
+                    _fillPaint.Color = ToSKColor(span.BackgroundColor);
+                    canvas.DrawRect(new SKRect(curX, curY, curX + w, curY + maxLineH), _fillPaint);
                 }
 
-                using var paint = new SKPaint { Color = color, IsAntialias = true };
-                canvas.DrawText(span.Text, curX, baselineY, SKTextAlign.Left, font, paint);
+                _textPaint.Color = color;
+                canvas.DrawText(span.Text, curX, baselineY, SKTextAlign.Left, font, _textPaint);
 
                 var dec = span.TextDecorations != TextDecorations.None ? span.TextDecorations : label.TextDecorations;
-                if (dec.HasFlag(TextDecorations.Underline))
-                    canvas.DrawLine(curX, baselineY + 2, curX + w, baselineY + 2, paint);
-                if (dec.HasFlag(TextDecorations.Strikethrough))
-                    canvas.DrawLine(curX, baselineY + m.Ascent * 0.35f, curX + w, baselineY + m.Ascent * 0.35f, paint);
+                if ((dec & TextDecorations.Underline) != 0)
+                    canvas.DrawLine(curX, baselineY + 2, curX + w, baselineY + 2, _textPaint);
+                if ((dec & TextDecorations.Strikethrough) != 0)
+                    canvas.DrawLine(curX, baselineY + m.Ascent * 0.35f, curX + w, baselineY + m.Ascent * 0.35f, _textPaint);
 
                 curX += w;
             }
@@ -1538,9 +1551,57 @@ public sealed class SkiaMauiPainter(HeadlessMauiContext context, TargetTheme the
 
     private void PaintBackground(SKCanvas canvas, VisualElement ve, SKRect bounds)
     {
-        using var paint = CreateBrushPaint(ve.Background, ve.BackgroundColor, bounds);
+        var brush = ve.Background;
+        if (brush is null || Brush.IsNullOrEmpty(brush))
+        {
+            var fallback = ve.BackgroundColor;
+            if (fallback is not null && fallback != Colors.Transparent && fallback.Alpha > 0f)
+            {
+                _fillPaint.Color = ToSKColor(fallback);
+                canvas.DrawRect(bounds, _fillPaint);
+            }
+            return;
+        }
+        if (brush is SolidColorBrush scb && scb.Color is not null && scb.Color != Colors.Transparent && scb.Color.Alpha > 0f)
+        {
+            _fillPaint.Color = ToSKColor(scb.Color);
+            canvas.DrawRect(bounds, _fillPaint);
+            return;
+        }
+        using var paint = CreateBrushPaint(brush, ve.BackgroundColor, bounds);
         if (paint is not null)
+        {
             canvas.DrawRect(bounds, paint);
+            paint.Shader?.Dispose();
+        }
+    }
+
+    private static void ExtractSortedStops(GradientStopCollection collection, out SKColor[] colors, out float[] positions)
+    {
+        int n = collection.Count;
+        colors = new SKColor[n];
+        positions = new float[n];
+        for (int i = 0; i < n; i++)
+        {
+            var stop = collection[i];
+            positions[i] = stop.Offset;
+            colors[i] = ToSKColor(stop.Color);
+        }
+        // Small N (typically 2-5 stops): insertion sort avoids LINQ and Array.Sort delegate allocations
+        for (int i = 1; i < n; i++)
+        {
+            float kp = positions[i];
+            SKColor kc = colors[i];
+            int j = i - 1;
+            while (j >= 0 && positions[j] > kp)
+            {
+                positions[j + 1] = positions[j];
+                colors[j + 1] = colors[j];
+                j--;
+            }
+            positions[j + 1] = kp;
+            colors[j + 1] = kc;
+        }
     }
 
     private static SKPaint? CreateBrushPaint(Brush? brush, Color? fallbackColor, SKRect bounds)
@@ -1552,9 +1613,7 @@ public sealed class SkiaMauiPainter(HeadlessMauiContext context, TargetTheme the
 
             if (brush is LinearGradientBrush lgb && lgb.GradientStops.Count > 0)
             {
-                var stops = lgb.GradientStops.OrderBy(s => s.Offset).ToArray();
-                var colors = stops.Select(s => ToSKColor(s.Color)).ToArray();
-                var positions = stops.Select(s => s.Offset).ToArray();
+                ExtractSortedStops(lgb.GradientStops, out var colors, out var positions);
                 var start = new SKPoint(bounds.Left + (float)lgb.StartPoint.X * bounds.Width, bounds.Top + (float)lgb.StartPoint.Y * bounds.Height);
                 var end = new SKPoint(bounds.Left + (float)lgb.EndPoint.X * bounds.Width, bounds.Top + (float)lgb.EndPoint.Y * bounds.Height);
                 return new SKPaint
@@ -1565,9 +1624,7 @@ public sealed class SkiaMauiPainter(HeadlessMauiContext context, TargetTheme the
             }
             if (brush is RadialGradientBrush rgb && rgb.GradientStops.Count > 0)
             {
-                var stops = rgb.GradientStops.OrderBy(s => s.Offset).ToArray();
-                var colors = stops.Select(s => ToSKColor(s.Color)).ToArray();
-                var positions = stops.Select(s => s.Offset).ToArray();
+                ExtractSortedStops(rgb.GradientStops, out var colors, out var positions);
                 var center = new SKPoint(bounds.Left + (float)rgb.Center.X * bounds.Width, bounds.Top + (float)rgb.Center.Y * bounds.Height);
                 float radius = (float)(rgb.Radius * Math.Max(bounds.Width, bounds.Height));
                 return new SKPaint
@@ -1591,12 +1648,9 @@ public sealed class SkiaMauiPainter(HeadlessMauiContext context, TargetTheme the
             : SKColors.Black;
         byte alpha = (byte)Math.Clamp(shadow.Opacity * color.Alpha, 0, 255);
         float blur = Math.Max(1f, shadow.Radius / 2f);
-        using var paint = new SKPaint
-        {
-            Color = color.WithAlpha(alpha),
-            IsAntialias = true,
-            ImageFilter = SKImageFilter.CreateDropShadowOnly((float)shadow.Offset.X, (float)shadow.Offset.Y, blur, blur, color.WithAlpha(alpha))
-        };
+        var shadowColor = color.WithAlpha(alpha);
+        using var filter = SKImageFilter.CreateDropShadowOnly((float)shadow.Offset.X, (float)shadow.Offset.Y, blur, blur, shadowColor);
+        using var paint = new SKPaint { Color = shadowColor, IsAntialias = true, ImageFilter = filter };
         canvas.DrawRoundRect(bounds, radius, radius, paint);
     }
 
@@ -1607,23 +1661,16 @@ public sealed class SkiaMauiPainter(HeadlessMauiContext context, TargetTheme the
             : SKColors.Black;
         byte alpha = (byte)Math.Clamp(shadow.Opacity * color.Alpha, 0, 255);
         float blur = Math.Max(1f, shadow.Radius / 2f);
-        using var paint = new SKPaint
-        {
-            Color = color.WithAlpha(alpha),
-            IsAntialias = true,
-            ImageFilter = SKImageFilter.CreateDropShadowOnly((float)shadow.Offset.X, (float)shadow.Offset.Y, blur, blur, color.WithAlpha(alpha))
-        };
+        var shadowColor = color.WithAlpha(alpha);
+        using var filter = SKImageFilter.CreateDropShadowOnly((float)shadow.Offset.X, (float)shadow.Offset.Y, blur, blur, shadowColor);
+        using var paint = new SKPaint { Color = shadowColor, IsAntialias = true, ImageFilter = filter };
         canvas.DrawPath(path, paint);
     }
 
     private static void DrawElevationShadow(SKCanvas canvas, SKRect bounds, float radius, float elevation)
     {
-        using var paint = new SKPaint
-        {
-            Color = new SKColor(0, 0, 0, 46),
-            IsAntialias = true,
-            ImageFilter = SKImageFilter.CreateDropShadowOnly(0, elevation * 0.6f, elevation, elevation, new SKColor(0, 0, 0, 52))
-        };
+        using var filter = SKImageFilter.CreateDropShadowOnly(0, elevation * 0.6f, elevation, elevation, new SKColor(0, 0, 0, 52));
+        using var paint = new SKPaint { Color = new SKColor(0, 0, 0, 46), IsAntialias = true, ImageFilter = filter };
         canvas.DrawRoundRect(bounds, radius, radius, paint);
     }
 
@@ -1645,7 +1692,9 @@ public sealed class SkiaMauiPainter(HeadlessMauiContext context, TargetTheme the
         if (rect.Width <= 0 || rect.Height <= 0) return;
 
         var font = _fonts.ResolveFont(fontFamily, attrs, fontSize, _profile);
-        using var paint = new SKPaint { Color = color, IsAntialias = true };
+        _textPaint.Color = color;
+        bool hasUnderline = (decorations & TextDecorations.Underline) != 0;
+        bool hasStrike = (decorations & TextDecorations.Strikethrough) != 0;
 
         var metrics = font.Metrics;
         float baseLineH = Math.Max((float)(fontSize * 1.15), -metrics.Ascent + metrics.Descent + metrics.Leading);
@@ -1674,7 +1723,7 @@ public sealed class SkiaMauiPainter(HeadlessMauiContext context, TargetTheme the
                 canvas.ClipRect(rect);
                 if (Math.Abs(charSpacing) < 0.01)
                 {
-                    canvas.DrawText(text, sx, by, SKTextAlign.Left, font, paint);
+                    canvas.DrawText(text, sx, by, SKTextAlign.Left, font, _textPaint);
                 }
                 else
                 {
@@ -1682,14 +1731,14 @@ public sealed class SkiaMauiPainter(HeadlessMauiContext context, TargetTheme the
                     foreach (char ch in text)
                     {
                         string s = ch.ToString();
-                        canvas.DrawText(s, cx, by, SKTextAlign.Left, font, paint);
+                        canvas.DrawText(s, cx, by, SKTextAlign.Left, font, _textPaint);
                         cx += font.MeasureText(s) + (float)charSpacing;
                     }
                 }
-                if (decorations.HasFlag(TextDecorations.Underline))
-                    canvas.DrawLine(sx, by + 2, sx + singleW, by + 2, paint);
-                if (decorations.HasFlag(TextDecorations.Strikethrough))
-                    canvas.DrawLine(sx, by + metrics.Ascent * 0.35f, sx + singleW, by + metrics.Ascent * 0.35f, paint);
+                if (hasUnderline)
+                    canvas.DrawLine(sx, by + 2, sx + singleW, by + 2, _textPaint);
+                if (hasStrike)
+                    canvas.DrawLine(sx, by + metrics.Ascent * 0.35f, sx + singleW, by + metrics.Ascent * 0.35f, _textPaint);
                 canvas.Restore();
                 return;
             }
@@ -1722,7 +1771,7 @@ public sealed class SkiaMauiPainter(HeadlessMauiContext context, TargetTheme the
 
             if (Math.Abs(charSpacing) < 0.01)
             {
-                canvas.DrawText(line, x, baselineY, SKTextAlign.Left, font, paint);
+                canvas.DrawText(line, x, baselineY, SKTextAlign.Left, font, _textPaint);
             }
             else
             {
@@ -1730,15 +1779,15 @@ public sealed class SkiaMauiPainter(HeadlessMauiContext context, TargetTheme the
                 foreach (char ch in line)
                 {
                     string s = ch.ToString();
-                    canvas.DrawText(s, cx, baselineY, SKTextAlign.Left, font, paint);
+                    canvas.DrawText(s, cx, baselineY, SKTextAlign.Left, font, _textPaint);
                     cx += font.MeasureText(s) + (float)charSpacing;
                 }
             }
 
-            if (decorations.HasFlag(TextDecorations.Underline))
-                canvas.DrawLine(x, baselineY + 2, x + lineW, baselineY + 2, paint);
-            if (decorations.HasFlag(TextDecorations.Strikethrough))
-                canvas.DrawLine(x, baselineY + metrics.Ascent * 0.35f, x + lineW, baselineY + metrics.Ascent * 0.35f, paint);
+            if (hasUnderline)
+                canvas.DrawLine(x, baselineY + 2, x + lineW, baselineY + 2, _textPaint);
+            if (hasStrike)
+                canvas.DrawLine(x, baselineY + metrics.Ascent * 0.35f, x + lineW, baselineY + metrics.Ascent * 0.35f, _textPaint);
         }
 
         canvas.Restore();
@@ -1755,7 +1804,7 @@ public sealed class SkiaMauiPainter(HeadlessMauiContext context, TargetTheme the
 
     internal static List<string> WrapText(string text, SKFont font, float maxWidth, float charSpacing, int maxLines)
     {
-        var result = new List<string>();
+        var result = new List<string>(4);
         var paragraphs = text.Replace("\r\n", "\n").Split('\n');
 
         foreach (var para in paragraphs)
@@ -1786,7 +1835,11 @@ public sealed class SkiaMauiPainter(HeadlessMauiContext context, TargetTheme the
             }
 
             if (maxLines > 0 && result.Count >= maxLines)
-                return result.Take(maxLines).ToList();
+            {
+                if (result.Count > maxLines)
+                    result.RemoveRange(maxLines, result.Count - maxLines);
+                return result;
+            }
         }
 
         if (result.Count == 0) result.Add(string.Empty);

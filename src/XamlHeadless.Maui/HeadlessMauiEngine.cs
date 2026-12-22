@@ -58,6 +58,7 @@ public sealed class HeadlessMauiEngine : IDisposable
 
     public Application ConfigureEnvironment(HeadlessRenderOptions options, IEnumerable<ResourceDictionary>? dictionaries = null)
     {
+        options.Validate();
         EnsureDispatcherInstalled();
 
         var profile = MauiPlatformProfile.FromKind(options.Profile);
@@ -103,6 +104,38 @@ public sealed class HeadlessMauiEngine : IDisposable
     public static bool GoToVisualState(VisualElement element, string stateName)
         => VisualStateManager.GoToState(element, stateName);
 
+    /// <summary>
+    /// Renders a view factory across every requested (PlatformProfileKind, TargetTheme) pair.
+    /// Defaults to all 3 MAUI OS profiles (Windows, Android, iOS) x Light and Dark (6 renders).
+    /// </summary>
+    public List<(RenderArtifact Artifact, LayoutNode LayoutTree)> RenderMatrix(
+        string designSystem,
+        string sceneName,
+        Func<View> viewFactory,
+        HeadlessRenderOptions baseOptions,
+        string outputDirectory,
+        IEnumerable<PlatformProfileKind>? profiles = null,
+        IEnumerable<TargetTheme>? themes = null,
+        Func<PlatformProfileKind, TargetTheme, IEnumerable<ResourceDictionary>>? dictionaryFactory = null)
+    {
+        baseOptions.Validate();
+        var targetProfiles = profiles ?? [PlatformProfileKind.MauiWindows, PlatformProfileKind.MauiAndroid, PlatformProfileKind.MauiIos];
+        var targetThemes = themes ?? [TargetTheme.Light, TargetTheme.Dark];
+
+        var results = new List<(RenderArtifact, LayoutNode)>();
+        foreach (var profile in targetProfiles)
+        {
+            foreach (var theme in targetThemes)
+            {
+                var cellOptions = baseOptions with { Profile = profile, Theme = theme };
+                var dicts = dictionaryFactory?.Invoke(profile, theme);
+                ConfigureEnvironment(cellOptions, dicts);
+                results.Add(RenderViewWithTree(designSystem, sceneName, viewFactory(), cellOptions, outputDirectory));
+            }
+        }
+        return results;
+    }
+
     public (RenderArtifact Artifact, LayoutNode LayoutTree) RenderViewWithTree(
         string designSystem,
         string sceneName,
@@ -110,6 +143,7 @@ public sealed class HeadlessMauiEngine : IDisposable
         HeadlessRenderOptions options,
         string outputDirectory)
     {
+        options.Validate();
         long allocBefore = GC.GetAllocatedBytesForCurrentThread();
         var totalSw = Stopwatch.StartNew();
         var phaseSw = Stopwatch.StartNew();
@@ -167,8 +201,8 @@ public sealed class HeadlessMauiEngine : IDisposable
             context.AdvanceVirtualFrames(options.VirtualAnimationFrames);
         double animMs = phaseSw.Elapsed.TotalMilliseconds;
 
-        // Re-layout settle pass if animations or async settle modified bounds/children
-        if (options.SettleDelayMs > 0 || options.VirtualAnimationFrames > 0)
+        // Re-layout settle pass only when wall-clock settle or virtual animations actually ran
+        if (options.SettleDelayMs > 0 || context.TotalAnimationTicks > 0)
         {
             phaseSw.Restart();
             HeadlessViewHandler.EnsureHandlerTree(page, context);
@@ -189,19 +223,32 @@ public sealed class HeadlessMauiEngine : IDisposable
         canvas.Clear(SkiaMauiPainter.ToSKColor(bgColor));
         canvas.Scale((float)options.DpiScale, (float)options.DpiScale);
 
-        var painter = new SkiaMauiPainter(context, options.Theme);
-        painter.PaintView(canvas, page);
+        using (var painter = new SkiaMauiPainter(context, options.Theme))
+        {
+            painter.PaintView(canvas, page);
+        }
         canvas.Restore();
-        canvas.Flush();
         double paintMs = phaseSw.Elapsed.TotalMilliseconds;
 
         // Pixel SHA-256 + PNG encode
         phaseSw.Restart();
-        Directory.CreateDirectory(outputDirectory);
-        string profileTag = options.Profile.ToString().Replace("Maui", "").ToLowerInvariant();
-        string safeName = SanitizeFileName($"{designSystem}_{sceneName}_{profileTag}_{options.Theme.ToString().ToLowerInvariant()}");
-        string pngPath = System.IO.Path.Combine(outputDirectory, $"{safeName}.png");
-        string jsonPath = System.IO.Path.Combine(outputDirectory, $"{safeName}.layout.json");
+        string pngPath = string.Empty;
+        string jsonPath = string.Empty;
+        if (options.WritePng || options.WriteLayoutJson)
+        {
+            Directory.CreateDirectory(outputDirectory);
+            string profileTag = options.Profile switch
+            {
+                PlatformProfileKind.MauiAndroid => "android",
+                PlatformProfileKind.MauiIos => "ios",
+                PlatformProfileKind.MauiWindows => "windows",
+                _ => "wpfwindows"
+            };
+            string themeTag = options.Theme == TargetTheme.Dark ? "dark" : "light";
+            string safeName = SanitizeFileName($"{designSystem}_{sceneName}_{profileTag}_{themeTag}");
+            pngPath = System.IO.Path.Combine(outputDirectory, $"{safeName}.png");
+            jsonPath = System.IO.Path.Combine(outputDirectory, $"{safeName}.layout.json");
+        }
 
         string pixelHash;
         using (var pixmap = surface.PeekPixels())
@@ -283,7 +330,9 @@ public sealed class HeadlessMauiEngine : IDisposable
         unsafe
         {
             var span = new ReadOnlySpan<byte>((void*)pixmap.GetPixels(), pixmap.BytesSize);
-            return Convert.ToHexString(SHA256.HashData(span))[..16].ToLowerInvariant();
+            Span<byte> digest = stackalloc byte[32];
+            SHA256.TryHashData(span, digest, out _);
+            return Convert.ToHexStringLower(digest[..8]);
         }
     }
 
@@ -498,9 +547,29 @@ public sealed class HeadlessMauiEngine : IDisposable
     }
 
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> _patchedTextMeasurerAssemblies = new(StringComparer.Ordinal);
+    private static int _assemblyLoadGeneration = 1;
+    private static bool _assemblyLoadHooked;
+    private int _lastScannedGeneration;
 
     private void InjectToolkitTextMeasurers(MauiPlatformProfile profile)
     {
+        if (!_assemblyLoadHooked)
+        {
+            lock (StaticLock)
+            {
+                if (!_assemblyLoadHooked)
+                {
+                    AppDomain.CurrentDomain.AssemblyLoad += (_, _) => Interlocked.Increment(ref _assemblyLoadGeneration);
+                    _assemblyLoadHooked = true;
+                }
+            }
+        }
+
+        int currentGen = Volatile.Read(ref _assemblyLoadGeneration);
+        if (_lastScannedGeneration == currentGen)
+            return;
+        _lastScannedGeneration = currentGen;
+
         foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())
         {
             if (asm.IsDynamic) continue;
@@ -540,6 +609,12 @@ public sealed class HeadlessMauiEngine : IDisposable
     {
         internal HeadlessFontRegistry? Fonts;
         internal MauiPlatformProfile? Profile;
+
+        public void Configure(HeadlessFontRegistry fonts, MauiPlatformProfile profile)
+        {
+            Fonts = fonts;
+            Profile = profile;
+        }
 
         protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
         {

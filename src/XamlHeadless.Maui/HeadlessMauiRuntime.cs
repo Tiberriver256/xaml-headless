@@ -66,12 +66,12 @@ internal sealed class HeadlessAnimationManager : IAnimationManager
     public bool AutoStartTicker { get; set; } = true;
     public ITicker Ticker { get; } = new HeadlessTicker();
     public int ActiveAnimationCount => _animations.Count;
+    public int TotalTicksExecuted { get; private set; }
 
     public void Add(Microsoft.Maui.Animations.Animation animation)
     {
         if (!_animations.Contains(animation))
             _animations.Add(animation);
-        // Step immediately in virtual milliseconds so mount/FadeTo/TranslateTo animations settle cleanly
         StepVirtualTime(1500.0);
     }
 
@@ -80,12 +80,15 @@ internal sealed class HeadlessAnimationManager : IAnimationManager
         _animations.Remove(animation);
     }
 
-    public void StepVirtualTime(double totalMilliseconds = 1500.0, double dtMilliseconds = 16.6667)
+    public int StepVirtualTime(double totalMilliseconds = 1500.0, double dtMilliseconds = 16.6667)
     {
+        if (_animations.Count == 0)
+            return 0;
+
+        int executed = 0;
         int steps = Math.Max(1, (int)Math.Ceiling(totalMilliseconds / dtMilliseconds));
         for (int s = 0; s < steps && _animations.Count > 0; s++)
         {
-            // Snapshot to safely handle callbacks that add/remove animations during Tick()
             var snapshot = _animations.ToArray();
             foreach (var anim in snapshot)
             {
@@ -96,13 +99,14 @@ internal sealed class HeadlessAnimationManager : IAnimationManager
                 }
 
                 anim.Tick(dtMilliseconds * SpeedModifier);
+                executed++;
+                TotalTicksExecuted++;
 
                 if (anim.HasFinished)
-                {
                     _animations.Remove(anim);
-                }
             }
         }
+        return executed;
     }
 }
 
@@ -685,34 +689,40 @@ public sealed class HeadlessViewHandler : IViewHandler
             handler.SetVirtualView(view);
             view.Handler = handler;
         }
-        AttachChildrenHandlers(view, context);
+        AttachChildrenHandlers(view, context, recurseAttached: true);
     }
 
-    private static void AttachChildrenHandlers(IView view, HeadlessMauiContext context)
+    private static void AttachChildrenHandlers(IView view, HeadlessMauiContext context, bool recurseAttached = false)
     {
+        static void AttachChild(IView child, HeadlessMauiContext ctx, bool recurse)
+        {
+            if (child.Handler is null || recurse)
+                EnsureHandlerTree(child, ctx);
+        }
+
         if (view is Microsoft.Maui.ILayout layout)
         {
             for (int i = 0; i < layout.Count; i++)
-                EnsureHandlerTree(layout[i], context);
+                AttachChild(layout[i], context, recurseAttached);
         }
         else if (view is IContentView cv && cv.PresentedContent is IView content)
         {
-            EnsureHandlerTree(content, context);
+            AttachChild(content, context, recurseAttached);
         }
         else if (view is IBorderView bv && bv.PresentedContent is IView bContent)
         {
-            EnsureHandlerTree(bContent, context);
+            AttachChild(bContent, context, recurseAttached);
         }
         else if (view is IScrollView sv && sv.PresentedContent is IView sContent)
         {
-            EnsureHandlerTree(sContent, context);
+            AttachChild(sContent, context, recurseAttached);
         }
         else if (view is IVisualTreeElement vte)
         {
             foreach (var child in vte.GetVisualChildren())
             {
                 if (child is IView childView)
-                    EnsureHandlerTree(childView, context);
+                    AttachChild(childView, context, recurseAttached);
             }
         }
     }
@@ -725,6 +735,7 @@ public sealed class HeadlessMauiContext : IMauiContext
     public IServiceProvider Services { get; }
     public IMauiHandlersFactory Handlers { get; }
     internal HeadlessAnimationManager Animations { get; }
+    public int TotalAnimationTicks => Animations.TotalTicksExecuted;
 
     public HeadlessMauiContext(MauiPlatformProfile profile, HeadlessFontRegistry fonts)
     {
@@ -735,7 +746,7 @@ public sealed class HeadlessMauiContext : IMauiContext
         Handlers = new HeadlessHandlersFactory(this);
     }
 
-    public void AdvanceVirtualFrames(int frameCount = 120) => Animations.StepVirtualTime(frameCount * 16.6667);
+    public int AdvanceVirtualFrames(int frameCount = 120) => Animations.StepVirtualTime(frameCount * 16.6667);
 
     private sealed class HeadlessServiceProvider(HeadlessMauiContext ctx, HeadlessAnimationManager animManager) : IServiceProvider
     {

@@ -17,11 +17,14 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
-      - name: Install system fonts & gcc
+      - name: Install system fonts and gcc
         run: sudo apt-get update && sudo apt-get install -y gcc fonts-liberation fonts-dejavu-core
 
       - name: Build solution (Release, 0 warnings)
         run: dotnet build XamlHeadless.slnx -c Release
 
-      - name: Run 30-test Conformance, 9-Library Fault-Attribution & Benchmarks
+      - name: Run Property, Differential, and Coverage Tests
+        run: dotnet test tests/XamlHeadless.Tests/XamlHeadless.Tests.csproj -c Release --no-build --collect:"XPlat Code Coverage"
+
+      - name: Run 30-test Conformance, 9-Library Fault Attribution, Benchmarks, and IL Audit
         run: dotnet run --project src/XamlHeadless.Verification/XamlHeadless.Verification.csproj -c Release --no-build

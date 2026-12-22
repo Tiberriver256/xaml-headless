@@ -188,7 +188,7 @@ var (artifact, layoutTree) = engine.RenderViewWithTree(
 
 ## Verification and fault attribution
 
-`VisualDiagnosticsAnalyzer` compares every `LayoutNode` bounding box against the rendered PNG pixels and classifies failures into three buckets:
+`XamlHeadless.Diagnostics` (`VisualDiagnosticsAnalyzer` and `CausalProfiler`) compares every `LayoutNode` bounding box against rendered PNG pixels, audits compiled IL for hot-path boxing, and classifies visual failures into three buckets:
 
 - `DS001` and `DS003` (`DesignSystemOrXamlBug`). Zero-size text collapse or sibling text overlap over 30%.
 - `ASY001` (`AsyncOrPlatformQuirk`). Visible leaf stuck at opacity `<= 0.01`, excluding dormant WPF template overlays.
@@ -196,9 +196,12 @@ var (artifact, layoutTree) = engine.RenderViewWithTree(
 
 Measured results on Linux x64:
 
+- 19 of 19 xUnit property-based, differential (WPF vs MAUI, warm vs ephemeral, pooled vs fresh, 4-core parallel vs sequential), and behavioral coverage tests pass in 5 seconds.
+- Coverlet line coverage: `XamlHeadless.Core` 100.0% (418/418), `XamlHeadless.Diagnostics` 98.4% (502/510), `XamlHeadless.Wpf` 93.2% (1,076/1,154), `XamlHeadless.Maui` 86.6% (3,884/4,486).
 - 30 of 30 conformance tests pass (18 MAUI and 12 WPF), including 5 consecutive bit-exact SHA-256 runs.
 - 17 of 17 real scenes across 9 unmodified libraries pass with 100.0% engine coverage, 1,743 visual nodes, 717 leaves, 0 errors, and 0 warnings.
 - 3 of 3 controlled fault-injection proofs catch `DS003`, `ASY001`, and `RND002`.
+- 10 hot rendering methods pass compiled IL auditing with 0 `box` opcodes.
 - 150+ exported Win32 C functions intercept 25 live calls across 15 unique Win32 APIs during verification.
 
 ## Benchmarks
@@ -207,11 +210,11 @@ Measured in `Release` mode on Linux x64 (`.NET 10.0.15`, 4 vCPUs, no GPU):
 
 | Mode | Resolution | Output | Mean | P50 | Throughput | Alloc per render |
 | :--- | :---: | :--- | :---: | :---: | :---: | :---: |
-| MAUI warm pooled | `1470x1020` | PNG and JSON | `72.3 ms` | `71.5 ms` | `13.8 RPS` | `3.49 MB` |
-| MAUI CI hash mode | `1470x1020` | In-memory SHA-256 | `41.8 ms` | `35.4 ms` | `23.9 RPS` | `3.40 MB` |
-| MAUI 4-core parallel | `1470x1020` | In-memory SHA-256 (48 runs) | `1.24 s` total | n/a | `38.7 RPS` | n/a |
-| WPF warm with shim and Skia PNG | `1560x930` | PNG and JSON | `116.3 ms` | `109.7 ms` | `8.6 RPS` | `8.06 MB` |
-| WPF CI hash mode | `1560x930` | In-memory SHA-256 | `73.3 ms` | `73.6 ms` | `13.6 RPS` | `7.72 MB` |
+| MAUI warm pooled | `1470x1020` | PNG and JSON | `76.0 ms` | `68.9 ms` | `13.2 RPS` | `3.43 MB` |
+| MAUI CI hash mode | `1470x1020` | In-memory SHA-256 | `38.6 ms` | `35.0 ms` | `25.9 RPS` | `3.32 MB` |
+| MAUI 4-core parallel | `1470x1020` | In-memory SHA-256 (48 runs) | `1.15 s` total | n/a | `41.6 RPS` | n/a |
+| WPF warm with pooled RTB and Skia PNG | `1560x930` | PNG and JSON | `76.6 ms` | `76.1 ms` | `13.1 RPS` | `2.13 MB` |
+| WPF CI hash mode | `1560x930` | In-memory SHA-256 | `42.8 ms` | `41.8 ms` | `23.4 RPS` | `1.87 MB` |
 
 ## Documentation
 

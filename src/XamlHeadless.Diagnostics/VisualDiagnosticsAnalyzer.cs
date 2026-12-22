@@ -193,28 +193,39 @@ public static class VisualDiagnosticsAnalyzer
         int x1 = Math.Clamp((int)Math.Ceiling((x + w) * dpiScale), x0 + 1, bmp.Width);
         int y1 = Math.Clamp((int)Math.Ceiling((y + h) * dpiScale), y0 + 1, bmp.Height);
 
-        // Compare against local corner pixel AND root background to detect drawn content even inside colored cards
-        SKColor localRef = bmp.GetPixel(x0, y0);
+        ReadOnlySpan<byte> pixels = bmp.GetPixelSpan();
+        int rowBytes = bmp.RowBytes;
+        int bpp = bmp.BytesPerPixel;
+        bool isBgra = bmp.ColorType == SKColorType.Bgra8888;
+        if (pixels.IsEmpty || bpp < 3)
+            return 0;
+
+        static (byte R, byte G, byte B) ReadRgb(ReadOnlySpan<byte> buf, int offset, bool bgra)
+            => bgra ? (buf[offset + 2], buf[offset + 1], buf[offset]) : (buf[offset], buf[offset + 1], buf[offset + 2]);
+
+        var (lr, lg, lb) = ReadRgb(pixels, y0 * rowBytes + x0 * bpp, isBgra);
+        byte rr = rootBg.Red, rg = rootBg.Green, rb = rootBg.Blue;
+
         int step = Math.Max(1, Math.Min(x1 - x0, y1 - y0) / 24);
         int sampled = 0;
         int contrasting = 0;
 
         for (int py = y0; py < y1; py += step)
         {
+            int rowStart = py * rowBytes;
             for (int px = x0; px < x1; px += step)
             {
                 sampled++;
-                var c = bmp.GetPixel(px, py);
-                if (ColorDiff(c, localRef) > 12 || ColorDiff(c, rootBg) > 12)
+                var (r, g, b) = ReadRgb(pixels, rowStart + px * bpp, isBgra);
+                int diffLocal = Math.Abs(r - lr) + Math.Abs(g - lg) + Math.Abs(b - lb);
+                int diffRoot = Math.Abs(r - rr) + Math.Abs(g - rg) + Math.Abs(b - rb);
+                if (diffLocal > 12 || diffRoot > 12)
                     contrasting++;
             }
         }
 
         return sampled > 0 ? (double)contrasting / sampled : 0;
     }
-
-    private static int ColorDiff(SKColor a, SKColor b)
-        => Math.Abs(a.Red - b.Red) + Math.Abs(a.Green - b.Green) + Math.Abs(a.Blue - b.Blue);
 
     private static bool IsDormantWpfTemplateStateLayer(string nodePath, LayoutNode node)
     {

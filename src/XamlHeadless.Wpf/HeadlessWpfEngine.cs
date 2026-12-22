@@ -30,6 +30,11 @@ public sealed class HeadlessWpfEngine : IDisposable
     private static readonly object InitLock = new();
 
     private Window? _warmWindow;
+    private Border? _warmRootBorder;
+    private RenderTargetBitmap? _pooledRtb;
+    private int _pooledRtbW;
+    private int _pooledRtbH;
+    private double _pooledRtbDpi;
     private byte[]? _pixelScratch;
 
     public HeadlessWpfEngine()
@@ -45,8 +50,10 @@ public sealed class HeadlessWpfEngine : IDisposable
         {
             _warmWindow.Close();
             _warmWindow = null;
+            _warmRootBorder = null;
             PumpDispatcher();
         }
+        _pooledRtb = null;
     }
 
     public static HeadlessPlatform EnsurePlatformInitialized()
@@ -96,6 +103,47 @@ public sealed class HeadlessWpfEngine : IDisposable
         return XamlReader.Parse(xaml);
     }
 
+    private RenderTargetBitmap GetOrCreateRtb(int pixelWidth, int pixelHeight, double dpi)
+    {
+        if (_pooledRtb is not null && _pooledRtbW == pixelWidth && _pooledRtbH == pixelHeight && Math.Abs(_pooledRtbDpi - dpi) < 0.01)
+        {
+            _pooledRtb.Clear();
+            return _pooledRtb;
+        }
+
+        _pooledRtb = new RenderTargetBitmap(pixelWidth, pixelHeight, dpi, dpi, PixelFormats.Pbgra32);
+        _pooledRtbW = pixelWidth;
+        _pooledRtbH = pixelHeight;
+        _pooledRtbDpi = dpi;
+        return _pooledRtb;
+    }
+
+    private static string ComputeSha256Hex16(ReadOnlySpan<byte> pixels)
+    {
+        Span<byte> digest = stackalloc byte[32];
+        SHA256.TryHashData(pixels, digest, out _);
+        return Convert.ToHexStringLower(digest[..8]);
+    }
+
+    public List<(RenderArtifact Artifact, LayoutNode LayoutTree)> RenderThemePair(
+        string designSystem,
+        string sceneName,
+        Func<TargetTheme, FrameworkElement> elementFactory,
+        HeadlessRenderOptions baseOptions,
+        string outputDirectory,
+        Action<TargetTheme>? configureTheme = null)
+    {
+        baseOptions.Validate();
+        var results = new List<(RenderArtifact, LayoutNode)>(2);
+        foreach (var theme in new[] { TargetTheme.Light, TargetTheme.Dark })
+        {
+            configureTheme?.Invoke(theme);
+            var cellOptions = baseOptions with { Theme = theme };
+            results.Add(RenderElementWithTree(designSystem, sceneName, elementFactory(theme), cellOptions, outputDirectory));
+        }
+        return results;
+    }
+
     public (RenderArtifact Artifact, LayoutNode LayoutTree) RenderElementWithTree(
         string designSystem,
         string sceneName,
@@ -104,6 +152,7 @@ public sealed class HeadlessWpfEngine : IDisposable
         string outputDirectory,
         bool reuseHostWindow = true)
     {
+        options.Validate();
         EnsureApplication();
         Win32HeadlessShim.Configure(options.Width, options.Height, options.DpiScale, options.Theme == TargetTheme.Dark);
         long allocBefore = GC.GetAllocatedBytesForCurrentThread();
@@ -119,20 +168,20 @@ public sealed class HeadlessWpfEngine : IDisposable
         Brush bgBrush = new SolidColorBrush(bgColor);
         bgBrush.Freeze();
 
-        var rootContainer = new Border
-        {
-            Width = options.Width,
-            Height = options.Height,
-            Background = bgBrush,
-            Child = content
-        };
-
         Window window;
+        Border rootContainer;
         bool ephemeralWindow = !reuseHostWindow;
         if (reuseHostWindow)
         {
-            if (_warmWindow is null)
+            if (_warmWindow is null || _warmRootBorder is null)
             {
+                _warmRootBorder = new Border
+                {
+                    Width = options.Width,
+                    Height = options.Height,
+                    Background = bgBrush,
+                    Child = content
+                };
                 _warmWindow = new Window
                 {
                     Width = options.Width,
@@ -140,22 +189,34 @@ public sealed class HeadlessWpfEngine : IDisposable
                     WindowStyle = WindowStyle.None,
                     ResizeMode = ResizeMode.NoResize,
                     Background = bgBrush,
-                    Content = rootContainer,
+                    Content = _warmRootBorder,
                     ShowInTaskbar = false
                 };
                 _warmWindow.Show();
             }
             else
             {
+                _warmRootBorder.Width = options.Width;
+                _warmRootBorder.Height = options.Height;
+                _warmRootBorder.Background = bgBrush;
+                _warmRootBorder.CornerRadius = new CornerRadius(0);
+                _warmRootBorder.Child = content;
                 _warmWindow.Width = options.Width;
                 _warmWindow.Height = options.Height;
                 _warmWindow.Background = bgBrush;
-                _warmWindow.Content = rootContainer;
             }
             window = _warmWindow;
+            rootContainer = _warmRootBorder;
         }
         else
         {
+            rootContainer = new Border
+            {
+                Width = options.Width,
+                Height = options.Height,
+                Background = bgBrush,
+                Child = content
+            };
             window = new Window
             {
                 Width = options.Width,
@@ -190,13 +251,13 @@ public sealed class HeadlessWpfEngine : IDisposable
         }
         double layoutMs = phaseSw.Elapsed.TotalMilliseconds;
 
-        // Rasterization via MILCore synchronous RenderTargetBitmap
+        // Rasterization via MILCore synchronous RenderTargetBitmap (pooled when dimensions match)
         phaseSw.Restart();
         int pixelWidth = (int)Math.Round(options.Width * options.DpiScale);
         int pixelHeight = (int)Math.Round(options.Height * options.DpiScale);
         double dpi = 96.0 * options.DpiScale;
 
-        var rtb = new RenderTargetBitmap(pixelWidth, pixelHeight, dpi, dpi, PixelFormats.Pbgra32);
+        var rtb = GetOrCreateRtb(pixelWidth, pixelHeight, dpi);
         rtb.Render(rootContainer);
 
         int stride = pixelWidth * 4;
@@ -214,17 +275,21 @@ public sealed class HeadlessWpfEngine : IDisposable
 
         // Pixel SHA-256 + PNG encode
         phaseSw.Restart();
-        Directory.CreateDirectory(outputDirectory);
-        string safeName = SanitizeFileName($"{designSystem}_{sceneName}_{options.Theme.ToString().ToLowerInvariant()}");
-        string pngPath = Path.Combine(outputDirectory, $"{safeName}.png");
-        string jsonPath = Path.Combine(outputDirectory, $"{safeName}.layout.json");
+        string pngPath = string.Empty;
+        string jsonPath = string.Empty;
+        if (options.WritePng || options.WriteLayoutJson)
+        {
+            Directory.CreateDirectory(outputDirectory);
+            string themeTag = options.Theme == TargetTheme.Dark ? "dark" : "light";
+            string safeName = SanitizeFileName($"{designSystem}_{sceneName}_{themeTag}");
+            pngPath = Path.Combine(outputDirectory, $"{safeName}.png");
+            jsonPath = Path.Combine(outputDirectory, $"{safeName}.layout.json");
+        }
 
-        string pixelHash = Convert.ToHexString(SHA256.HashData(_pixelScratch.AsSpan(0, byteCount)))[..16].ToLowerInvariant();
+        string pixelHash = ComputeSha256Hex16(_pixelScratch.AsSpan(0, byteCount));
 
         if (options.WritePng)
-        {
             EncodePbgra32ToPng(_pixelScratch, pixelWidth, pixelHeight, stride, pngPath);
-        }
         double pngMs = phaseSw.Elapsed.TotalMilliseconds;
 
         // Layout JSON extraction
@@ -241,7 +306,7 @@ public sealed class HeadlessWpfEngine : IDisposable
         }
         else
         {
-            window.Content = null;
+            rootContainer.Child = null;
         }
 
         totalSw.Stop();
@@ -451,7 +516,7 @@ public sealed class HeadlessWpfEngine : IDisposable
         int pixelHeight = (int)Math.Round(options.Height * options.DpiScale);
         double dpi = 96.0 * options.DpiScale;
 
-        var rtb = new RenderTargetBitmap(pixelWidth, pixelHeight, dpi, dpi, PixelFormats.Pbgra32);
+        var rtb = GetOrCreateRtb(pixelWidth, pixelHeight, dpi);
         rtb.Render(window);
 
         int stride = pixelWidth * 4;
@@ -467,11 +532,18 @@ public sealed class HeadlessWpfEngine : IDisposable
         double paintMs = phaseSw.Elapsed.TotalMilliseconds;
 
         phaseSw.Restart();
-        Directory.CreateDirectory(outputDirectory);
-        string safeName = SanitizeFileName($"{designSystem}_{sceneName}_{options.Theme.ToString().ToLowerInvariant()}");
-        string pngPath = Path.Combine(outputDirectory, $"{safeName}.png");
-        string jsonPath = Path.Combine(outputDirectory, $"{safeName}.layout.json");
-        string pixelHash = Convert.ToHexString(SHA256.HashData(_pixelScratch.AsSpan(0, byteCount)))[..16].ToLowerInvariant();
+        string pngPath = string.Empty;
+        string jsonPath = string.Empty;
+        if (options.WritePng || options.WriteLayoutJson)
+        {
+            Directory.CreateDirectory(outputDirectory);
+            string themeTag = options.Theme == TargetTheme.Dark ? "dark" : "light";
+            string safeName = SanitizeFileName($"{designSystem}_{sceneName}_{themeTag}");
+            pngPath = Path.Combine(outputDirectory, $"{safeName}.png");
+            jsonPath = Path.Combine(outputDirectory, $"{safeName}.layout.json");
+        }
+
+        string pixelHash = ComputeSha256Hex16(_pixelScratch.AsSpan(0, byteCount));
         if (options.WritePng)
             EncodePbgra32ToPng(_pixelScratch, pixelWidth, pixelHeight, stride, pngPath);
         double pngMs = phaseSw.Elapsed.TotalMilliseconds;

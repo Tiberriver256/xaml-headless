@@ -81,6 +81,29 @@ foreach (var b in benchmarks)
         Console.WriteLine($"      Note: {b.Notes}");
 }
 
+// -------------------------------------------------------------------------
+// PILLAR 4: Causal Profiler & Compiled IL Opcode Hygiene Audit
+// -------------------------------------------------------------------------
+Console.WriteLine("\n[4/4] Running Causal Profiler (Virtual Speedup) & Compiled IL Hygiene Audit...");
+var mauiHotMethods = new HashSet<string>(StringComparer.Ordinal)
+{
+    "PaintView", "DrawTextInRect", "DrawFormattedSpans", "ResolveUncached",
+    "RenderViewWithTree", "GetDesiredSize", "ComputeNonUniformPixelRatio"
+};
+var wpfHotMethods = new HashSet<string>(StringComparer.Ordinal)
+{
+    "RenderElementWithTree", "RenderWindowWithTree", "ExtractLayoutTree"
+};
+var ilAudits = new List<IlMethodAudit>();
+ilAudits.AddRange(CausalProfiler.AuditAssemblyIl(typeof(XamlHeadless.Maui.HeadlessMauiEngine).Assembly, mauiHotMethods));
+ilAudits.AddRange(CausalProfiler.AuditAssemblyIl(typeof(XamlHeadless.Wpf.HeadlessWpfEngine).Assembly, wpfHotMethods));
+ilAudits.AddRange(CausalProfiler.AuditAssemblyIl(typeof(VisualDiagnosticsAnalyzer).Assembly, mauiHotMethods));
+
+int hotBoxCount = ilAudits.Sum(a => a.BoxCount);
+Console.WriteLine($"  Compiled IL Hot-Path Audit ({ilAudits.Count} methods, total box opcodes = {hotBoxCount}):");
+foreach (var a in ilAudits)
+    Console.WriteLine($"      {a.MethodName,-44} IL={a.IlBytes,4}B  box={a.BoxCount,2}  newobj={a.NewObjCount,2}  callvirt={a.CallVirtCount,3}");
+
 // Save structured JSON report
 var reportPayload = new
 {
@@ -89,7 +112,8 @@ var reportPayload = new
     Conformance = new { Passed = confPassed, Total = conformance.Count, Results = conformance },
     FaultAttribution = new { RealScenes = allReports, FaultInjectionProofs = injectionProofs },
     Win32ShimTelemetry = new { TotalCalls = win32Telemetry.Values.Sum(), UniqueApis = win32Telemetry.Count, ByApi = win32Telemetry },
-    Benchmarks = benchmarks
+    Benchmarks = benchmarks,
+    IlAudit = new { HotMethods = ilAudits, TotalHotBoxes = hotBoxCount }
 };
 var jsonOpts = new JsonSerializerOptions
 {
@@ -103,6 +127,7 @@ Console.WriteLine($"\n[Verification] Full report written to {reportPath}");
 
 bool allOk = confPassed == conformance.Count
              && injectionProofs.All(p => p.Passed)
-             && allReports.All(r => r.Passed);
+             && allReports.All(r => r.Passed)
+             && hotBoxCount == 0;
 Console.WriteLine($"[Verification] Overall Verdict: {(allOk ? "ALL PASSED" : "FAILED — SEE FINDINGS ABOVE")}");
 return allOk ? 0 : 1;

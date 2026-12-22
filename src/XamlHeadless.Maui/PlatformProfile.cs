@@ -272,8 +272,8 @@ public sealed class HeadlessFontRegistry
 
     private SKTypeface ResolveUncached(string family, FontAttributes attributes, MauiPlatformProfile profile)
     {
-        var weight = attributes.HasFlag(FontAttributes.Bold) ? SKFontStyleWeight.Bold : SKFontStyleWeight.Normal;
-        var slant = attributes.HasFlag(FontAttributes.Italic) ? SKFontStyleSlant.Italic : SKFontStyleSlant.Upright;
+        var weight = (attributes & FontAttributes.Bold) != 0 ? SKFontStyleWeight.Bold : SKFontStyleWeight.Normal;
+        var slant = (attributes & FontAttributes.Italic) != 0 ? SKFontStyleSlant.Italic : SKFontStyleSlant.Upright;
         var style = new SKFontStyle(weight, SKFontStyleWidth.Normal, slant);
 
         if (!string.IsNullOrWhiteSpace(family))

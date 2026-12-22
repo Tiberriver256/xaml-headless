@@ -29,7 +29,64 @@ public sealed record HeadlessRenderOptions(
     int VirtualAnimationFrames = 120,
     bool WriteLayoutJson = true,
     bool WritePng = true
-);
+)
+{
+    public static HeadlessRenderOptions ForWpf(
+        int width = 1000,
+        int height = 720,
+        double dpiScale = 1.0,
+        TargetTheme theme = TargetTheme.Light)
+        => new(width, height, dpiScale, theme, PlatformProfileKind.WpfWindows);
+
+    public static HeadlessRenderOptions ForMaui(
+        PlatformProfileKind profile = PlatformProfileKind.MauiWindows,
+        int width = 1000,
+        int height = 720,
+        double dpiScale = 1.5,
+        TargetTheme theme = TargetTheme.Light)
+    {
+        if (profile == PlatformProfileKind.WpfWindows)
+            throw new ArgumentException("Use a MAUI profile (MauiWindows, MauiAndroid, or MauiIos).", nameof(profile));
+        return new(width, height, dpiScale, theme, profile);
+    }
+
+    public HeadlessRenderOptions InCiHashMode() => this with { WritePng = false, WriteLayoutJson = false };
+    public HeadlessRenderOptions WithDarkTheme() => this with { Theme = TargetTheme.Dark };
+    public HeadlessRenderOptions WithLightTheme() => this with { Theme = TargetTheme.Light };
+    public HeadlessRenderOptions WithSize(int width, int height) => this with { Width = width, Height = height };
+    public HeadlessRenderOptions WithDpi(double dpiScale) => this with { DpiScale = dpiScale };
+
+    /// <summary>
+    /// Validates options at the engine entry boundary so internal layout and painting paths stay guard-free.
+    /// </summary>
+    public void Validate()
+    {
+        if (Width <= 0)
+            throw new ArgumentOutOfRangeException(nameof(Width), Width, "Width must be positive.");
+        if (Height <= 0)
+            throw new ArgumentOutOfRangeException(nameof(Height), Height, "Height must be positive.");
+        if (!double.IsFinite(DpiScale) || DpiScale <= 0 || DpiScale > 8.0)
+            throw new ArgumentOutOfRangeException(nameof(DpiScale), DpiScale, "DpiScale must be finite and in (0, 8].");
+        if (SettleDelayMs < 0)
+            throw new ArgumentOutOfRangeException(nameof(SettleDelayMs), SettleDelayMs, "SettleDelayMs must be non-negative.");
+        if (VirtualAnimationFrames < 0)
+            throw new ArgumentOutOfRangeException(nameof(VirtualAnimationFrames), VirtualAnimationFrames, "VirtualAnimationFrames must be non-negative.");
+        if (BackgroundHex is not null && !IsValidHexColor(BackgroundHex))
+            throw new ArgumentException($"Invalid BackgroundHex '{BackgroundHex}'. Expected #RGB, #RRGGBB, or #AARRGGBB.", nameof(BackgroundHex));
+    }
+
+    private static bool IsValidHexColor(string hex)
+    {
+        if (hex.Length is not (4 or 7 or 9) || hex[0] != '#')
+            return false;
+        for (int i = 1; i < hex.Length; i++)
+        {
+            if (!Uri.IsHexDigit(hex[i]))
+                return false;
+        }
+        return true;
+    }
+}
 
 public sealed record RenderPhaseTimings(
     double SetupMs,

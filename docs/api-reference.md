@@ -24,7 +24,13 @@ public sealed record HeadlessRenderOptions(
 
 - `PlatformProfileKind`: `WpfWindows`, `MauiWindows`, `MauiAndroid`, `MauiIos`.
 - `TargetTheme`: `Light`, `Dark`.
-- Set `WritePng: false` and `WriteLayoutJson: false` for CI hash mode (in-memory `PixelSha256` and `LayoutNode` with zero disk writes).
+- Presets and modifiers: `ForWpf(...)`, `ForMaui(...)`, `InCiHashMode()`, `WithDarkTheme()`, `WithLightTheme()`, `WithSize(w, h)`, `WithDpi(dpi)`, and `Validate()`.
+
+### `SnapshotLockfile`
+
+- `SnapshotLockfile.Load(string path)` / `Save(string path)` (atomic temp-file rename with ordinally sorted keys).
+- `Record(RenderArtifact)` / `RecordAll(IEnumerable<RenderArtifact>)`.
+- `Compare(IEnumerable<RenderArtifact>)` returning `SnapshotComparison` (`MatchedCount`, `Changed`, `Added`, `Removed`, `Passed`).
 
 ### `RenderArtifact` and `RenderPhaseTimings`
 
@@ -78,8 +84,9 @@ public sealed record RenderPhaseTimings(
 | `EnsureApplication()` | Returns or creates `Application.Current` with `ShutdownMode.OnExplicitShutdown`. |
 | `LoadResourceDictionaries(IEnumerable<ResourceDictionary>)` | Replaces `Application.Current.Resources.MergedDictionaries`. |
 | `ParseXaml(string xaml, Uri? baseUri = null)` | Parses WPF XAML via `XamlReader` with an optional `ParserContext.BaseUri`. |
-| `RenderElementWithTree(designSystem, sceneName, FrameworkElement, options, outputDir, bool reuseHostWindow = true)` | Renders a `FrameworkElement` inside a warm reusable or ephemeral `Window`, composites open `Popup` overlays, and returns `(RenderArtifact, LayoutNode)`. |
+| `RenderElementWithTree(designSystem, sceneName, FrameworkElement, options, outputDir, bool reuseHostWindow = true)` | Renders a `FrameworkElement` inside a warm reusable or ephemeral `Window`, pools `RenderTargetBitmap`, composites open `Popup` overlays, and returns `(RenderArtifact, LayoutNode)`. |
 | `RenderElement(...)` | Convenience overload returning `RenderArtifact`. |
+| `RenderThemePair(designSystem, sceneName, Func<TargetTheme, FrameworkElement>, baseOptions, outputDir, configureTheme)` | Renders Light and Dark themes in one call. |
 | `RenderWindowWithTree(designSystem, sceneName, Window, options, outputDir)` | Renders a custom `Window` subclass (`FluentWindow`, `MetroWindow`), firing `SourceInitialized` and `Loaded` through `Win32HeadlessShim` and compositing DWM backdrops and open `Popup` overlays. |
 
 ### `Win32HeadlessShim` and `Win32HeadlessState`
@@ -104,6 +111,7 @@ public sealed record RenderPhaseTimings(
 | `LoadResourceDictionaries(IEnumerable<ResourceDictionary>)` | Appends dictionaries to `Application.Current.Resources.MergedDictionaries`. |
 | `LoadXaml<T>(string xaml)` | Loads XAML into a `BindableObject` via `LoadFromXaml`. |
 | `HeadlessMauiEngine.GoToVisualState(VisualElement, string stateName)` | Applies a `VisualStateManager` state (`"PointerOver"`, `"Pressed"`, `"Focused"`, `"Disabled"`) before capture. |
+| `RenderMatrix(designSystem, sceneName, Func<View>, baseOptions, outputDir, profiles, themes, dictionaryFactory)` | Renders a view factory across all requested `(PlatformProfileKind, TargetTheme)` combinations (defaults to 3 OS x 2 themes = 6 cells). |
 | `RenderViewWithTree(designSystem, sceneName, View, options, outputDir)` | Runs layout, animation settle, and pooled `SKSurface` painting via `SkiaMauiPainter`, returning `(RenderArtifact, LayoutNode)`. |
 | `RenderView(...)` | Convenience overload returning `RenderArtifact`. |
 
@@ -112,7 +120,9 @@ public sealed record RenderPhaseTimings(
 - Built-in profiles: `MauiPlatformProfile.Windows`, `MauiPlatformProfile.Android`, `MauiPlatformProfile.Ios`.
 - Lookup: `MauiPlatformProfile.FromKind(PlatformProfileKind)`.
 
-## `XamlHeadless.Verification`
+## `XamlHeadless.Diagnostics`
+
+Standalone library (no showcase NuGet dependencies) containing `VisualDiagnosticsAnalyzer` and `CausalProfiler`.
 
 ### `VisualDiagnosticsAnalyzer`
 
@@ -126,4 +136,7 @@ DiagnosticsReport report = VisualDiagnosticsAnalyzer.Analyze(
     double dpiScale);
 ```
 
-Returns `DiagnosticsReport` (`TotalNodes`, `LeafNodes`, `SupportedLeafNodes`, `EngineCoveragePercent`, `ErrorCount`, `WarningCount`, `Passed`, `Findings`). See [Fault attribution](fault-attribution.md) for all diagnostic codes.
+### `CausalProfiler`
+
+- `CausalProfiler.ProfilePipeline(Func<RenderPhaseTimings> runOnce, int warmupRuns = 2, int measuredRuns = 6)`. Returns `List<CausalPhaseProfile>` with phase shares, Amdahl bounds, and virtual-speedup sensitivity.
+- `CausalProfiler.AuditAssemblyIl(Assembly assembly, IReadOnlySet<string>? methodFilter = null)`. Returns `List<IlMethodAudit>` counting IL size, `box`, `newobj`, `newarr`, and `callvirt` opcodes.
