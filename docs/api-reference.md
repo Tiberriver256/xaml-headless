@@ -141,8 +141,9 @@ DiagnosticsReport report = VisualDiagnosticsAnalyzer.Analyze(
 - `CausalProfiler.ProfilePipeline(Func<RenderPhaseTimings> runOnce, int warmupRuns = 2, int measuredRuns = 6)`. Returns `List<CausalPhaseProfile>` with phase shares, Amdahl bounds, and virtual-speedup sensitivity.
 - `CausalProfiler.AuditAssemblyIl(Assembly assembly, IReadOnlySet<string>? methodFilter = null)`. Returns `List<IlMethodAudit>` counting IL size, `box`, `newobj`, `newarr`, and `callvirt` opcodes.
 
-### `ComponentStateMachineBuilder` and `LibraryModelTestRunner`
+### `ComponentStateMachineBuilder`, `LibraryModelTestRunner`, and `ModelTestOptions`
 
-- `ComponentStateMachineBuilder.Build(Type componentType, int maxStatesPerComponent = 24)`. Reverse-engineers `StateAxis` (Boolean, Enum, VisualState), `ComponentState`, and `StateTransition` graphs with 100% axis-value coverage.
+- `ComponentStateMachineBuilder.Build(Type componentType, int maxStatesPerComponent = 24, object? defaultInstance = null, bool tryEveryInputInEveryState = false)`. Anchors State 0 to real initial property values, reverse-engineers `StateAxis` (Boolean, Enum, VisualState), `ComponentState`, and directed `StateTransition` edges, and sets `IsExhaustive` and `TotalPossibleEdges`.
+- `ModelTestOptions` / `ModelTestOptions.Exhaustive(specOracle)`. Configures `MaxStatesPerComponent`, `TryEveryInputInEveryState`, `CheckPropertyConformance`, `CheckRoundTripVisualInvariance`, `CheckCommutativity`, and optional pluggable `SpecOracle`.
 - `LibraryModelTestRunner.DiscoverComponentTypes(Assembly assembly, Type baseControlType, Func<Type, bool>? excludePredicate = null)`. Discovers all public concrete components in an assembly.
-- `LibraryModelTestRunner.RunForAssembly(...)` / `RunForTypes(...)`. Traverses every component state machine headlessly under a scoped `CapturingSynchronizationContext` and returns `LibraryTimeToTestReport` with exact wall-clock **Time to test**.
+- `LibraryModelTestRunner.RunForAssembly(...)` / `RunForTypes(...)`. Walks transitions sequentially on a single live control instance under a scoped `CapturingSynchronizationContext`, evaluates all configured `ModelOracleKind` checks (`PropertyConformance`, `RoundTripVisualInvariance`, `Commutativity`, `SpecOracle`), and returns `LibraryTimeToTestReport` with exhaustive vs bounded counts, live transitions, `ModelOracleViolation` list, and wall-clock **Time to test**.

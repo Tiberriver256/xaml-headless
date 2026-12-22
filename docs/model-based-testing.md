@@ -1,6 +1,6 @@
 # Model-based testing and Time to test
 
-`XamlHeadless.Diagnostics` includes a reflection-based model-based test runner (`ComponentStateMachineBuilder` and `LibraryModelTestRunner`) that reverse-engineers a finite state machine for every component in any WPF or .NET MAUI assembly, traverses every discovered state transition headlessly, and measures the total wall-clock **Time to test** for the entire library.
+`XamlHeadless.Diagnostics` includes a reflection-based stateful model-based test runner (`ComponentStateMachineBuilder` and `LibraryModelTestRunner`) that reverse-engineers a finite state machine for every component in any WPF or .NET MAUI assembly, walks transitions on a single live control instance, verifies four step-by-step oracles, and measures total wall-clock **Time to test** for the entire library.
 
 ## How it works
 
@@ -8,52 +8,64 @@
 flowchart LR
     ASM["Any Unmodified WPF or<br/>.NET MAUI Assembly (.dll)"] --> DISC["LibraryModelTestRunner.DiscoverComponentTypes<br/>Public Concrete FrameworkElement / View Subclasses"]
     DISC --> FSM["ComponentStateMachineBuilder.Build<br/>Reflect Boolean Props, Enum Props,<br/>and TemplateVisualState Attributes"]
-    FSM --> GEN["State Space Generator<br/>Exhaustive Product (if <= cap)<br/>or 100% Axis-Value + Pairwise Covering"]
-    GEN --> RUN["Scoped CapturingSynchronizationContext<br/>Apply State Transitions -> Headless CI Hash Render"]
-    RUN --> REP["LibraryTimeToTestReport<br/>Components, Axes, States, Transitions,<br/>Distinct Visual Digests, Wall-Clock Time"]
+    FSM --> GRAPH["FSM Graph Generator<br/>Exhaustive Product + All Single-Input Edges<br/>or Bounded 100% Axis-Value + Pairwise Covering"]
+    GRAPH --> WALK["Live-Instance Stateful Walk<br/>Mutate Same Mounted Control + Scoped<br/>CapturingSynchronizationContext"]
+    WALK --> ORACLES["4 Step-by-Step Oracles<br/>PropertyConformance, RoundTripVisualInvariance,<br/>Commutativity, Pluggable SpecOracle"]
+    ORACLES --> REP["LibraryTimeToTestReport<br/>Exhaustive vs Bounded Counts, Live Transitions,<br/>Oracle Pass/Fail, Violations, Wall-Clock Time"]
 ```
 
 ### 1. Component discovery
 
 `LibraryModelTestRunner.DiscoverComponentTypes(assembly, baseControlType)` scans every public concrete subclass of `System.Windows.FrameworkElement` (WPF) or `Microsoft.Maui.Controls.View` (.NET MAUI) in the target assembly. Abstract classes, open generic definitions, and types without a public parameterless constructor are counted in `DiscoveredComponents` and skipped cleanly.
 
-### 2. Reverse-engineered state machine
+### 2. Reverse-engineered state machine and exhaustive vs bounded coverage
 
-For each constructible component, `ComponentStateMachineBuilder.Build(type, maxStatesPerComponent)` discovers three kinds of `StateAxis`:
+For each constructible component, `ComponentStateMachineBuilder.Build(type, maxStatesPerComponent, defaultInstance, tryEveryInputInEveryState)` anchors State 0 to the component's real initial property values and discovers three kinds of `StateAxis`:
 
 - **Boolean axes (`StateAxisKind.Boolean`).** Public read/write `bool` state properties declared by the library plus core control flags (`IsEnabled`, `IsChecked`, `IsToggled`, `IsIndeterminate`, `IsSelected`, `IsExpanded`, `IsReadOnly`, `IsRunning`, `IsPassword`, `IsThreeState`, `IsDefault`, `IsCancel`, `IsPressed`).
 - **Enum axes (`StateAxisKind.Enum`).** Public read/write enum properties (`2` to `12` variants) such as severity, appearance, shape, size, orientation, or placement.
 - **Visual state axes (`StateAxisKind.VisualState`).** States declared via `[TemplateVisualState(GroupName=..., Name=...)]` metadata.
 
-When a component's Cartesian product fits within `maxStatesPerComponent`, the generator emits the exhaustive product of every combination. When a component has high dimensionality (for example, 10 booleans = 1,024 states), the generator guarantees **100% coverage of every individual value on every axis** first and fills remaining slots with 2-wise pairwise interactions.
+When `RawStateSpaceSize <= maxStatesPerComponent`, `ComponentStateMachine.IsExhaustive` is `true` and `tryEveryInputInEveryState: true` emits every single-axis input edge from every state (`States.Count * sum(axis.Values.Count - 1)` directed transitions). When a component exceeds the state cap, `IsExhaustive` is `false` and the generator guarantees **100% coverage of every individual value on every axis** while avoiding conflicting `Minimum*` / `Maximum*` range mutations in the same bucket. Pass `ModelTestOptions.Exhaustive()` (or `--exhaustive` on the CLI) to remove the cap.
 
-### 3. Async-void fault containment
+### 3. Live stateful transition walks and four oracles
 
-Unmodified UI libraries frequently trigger `async void` property-changed handlers when state properties flip (for example, `UraniumUI.Material.Attachments.BackdropView.SlideToState`). `LibraryModelTestRunner` installs a scoped `CapturingSynchronizationContext` around state transitions so uncaught `async void` exceptions are contained cleanly instead of crashing the .NET ThreadPool.
+Instead of creating a fresh control per state, `LibraryModelTestRunner` walks planned transitions sequentially on the same live control instance and checks four oracles:
+
+- **`PropertyConformance`.** After every transition, reads back each mutated property from the live instance and flags silently ignored setters or unexpected clobbering.
+- **`RoundTripVisualInvariance`.** Transitions `s0 -> sK -> s0` on the same live instance and verifies the returned `PixelSha256` matches initial `s0`, catching dirty invalidation bugs and leaked visual states.
+- **`Commutativity`.** Runs `Set A then Set B` on one live instance and `Set B then Set A` on a second live instance for non-conflicting axis pairs, flagging property or pixel divergence caused by order-dependent setters.
+- **`SpecOracle`.** Accepts an optional `Func<object, ComponentState, RenderArtifact, IReadOnlyList<string>>` callback on `ModelTestOptions` so a design-system compiler can assert exact Figma or token expectations at every step.
+
+### 4. Async-void fault containment
+
+Unmodified UI libraries sometimes trigger `async void` property-changed handlers when state properties flip (for example, `UraniumUI.Material.Attachments.BackdropView.SlideToState`). `LibraryModelTestRunner` installs a scoped `CapturingSynchronizationContext` around transitions so uncaught `async void` exceptions are contained instead of terminating the test runner process.
 
 ## Running Time to test on all 9 libraries
 
 ```bash
 dotnet build XamlHeadless.slnx -c Release
 dotnet run --project src/XamlHeadless.Verification/XamlHeadless.Verification.csproj -c Release --no-build -- --time-to-test
+# Pass --exhaustive to remove the 12-state per-component cap:
+dotnet run --project src/XamlHeadless.Verification/XamlHeadless.Verification.csproj -c Release --no-build -- --time-to-test --exhaustive
 ```
 
-Measured in `Release` mode on Linux x64 (`.NET 10.0.15`, 4 vCPUs, `360x180` CI hash mode, up to 12 states per component with 100% axis-value coverage):
+Measured in `Release` mode on Linux x64 (`.NET 10.0.15`, 4 vCPUs, `360x180` CI hash mode, 12-state cap with exhaustive coverage reported explicitly):
 
-| Framework | Library | Components (rendered / discovered) | State axes | States rendered | Transitions | Distinct digests | Time to test |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| WPF | WPF-UI `4.3.0` | `63 / 68` | `194` | `434` | `371` | `153` | `3.76 s` |
-| WPF | MaterialDesignInXAML `5.4.0` | `41 / 44` | `134` | `292` | `251` | `69` | `4.85 s` |
-| WPF | MahApps.Metro `3.0.0` | `69 / 78` | `344` | `517` | `448` | `114` | `5.00 s` |
-| WPF | HandyControl `3.5.1` | `117 / 124` | `290` | `679` | `562` | `171` | `4.88 s` |
-| WPF | ModernWpfUI `0.9.6` | `39 / 44` | `145` | `279` | `240` | `41` | `2.34 s` |
-| .NET MAUI | UraniumUI.Material `3.0.0` | `20 / 24` | `75` | `175` | `155` | `43` | `610 ms` |
-| .NET MAUI | AlohaKit `1.0.100` | `18 / 20` | `75` | `116` | `98` | `47` | `155 ms` |
-| .NET MAUI | Syncfusion.Maui.Toolkit `1.0.13` | `43 / 55` | `293` | `465` | `422` | `80` | `1.38 s` |
-| .NET MAUI | CommunityToolkit.Maui `14.2.2` | `8 / 9` | `21` | `52` | `44` | `14` | `78 ms` |
-| **Total** | **9 unmodified libraries** | **`418 / 466`** | **`1,571`** | **`3,009`** | **`2,591`** | **`732`** | **`23.05 s`** |
+| Framework | Library | Components (rendered / discovered) | Exhaustive / constructible | States | Live transitions | Oracle checks (passed / total) | Violations | Time to test |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| WPF | WPF-UI `4.3.0` | `63 / 68` | `40 / 65` | `438` | `1,762` | `1,906 / 1,934` | `28` | `9.78 s` |
+| WPF | MaterialDesignInXAML `5.4.0` | `42 / 44` | `28 / 42` | `305` | `1,033` | `1,093 / 1,115` | `22` | `8.77 s` |
+| WPF | MahApps.Metro `3.0.0` | `69 / 78` | `40 / 69` | `517` | `1,438` | `1,894 / 1,934` | `40` | `7.13 s` |
+| WPF | HandyControl `3.5.1` | `119 / 124` | `91 / 119` | `682` | `2,262` | `2,474 / 2,490` | `16` | `8.36 s` |
+| WPF | ModernWpfUI `0.9.6` | `40 / 44` | `24 / 41` | `290` | `957` | `1,035 / 1,046` | `11` | `3.68 s` |
+| .NET MAUI | UraniumUI.Material `3.0.0` | `21 / 24` | `10 / 21` | `187` | `636` | `753 / 762` | `9` | `1.41 s` |
+| .NET MAUI | AlohaKit `1.0.100` | `18 / 20` | `13 / 19` | `118` | `345` | `404 / 408` | `4` | `387 ms` |
+| .NET MAUI | Syncfusion.Maui.Toolkit `1.0.13` | `43 / 55` | `10 / 44` | `465` | `1,481` | `1,949 / 1,972` | `23` | `2.22 s` |
+| .NET MAUI | CommunityToolkit.Maui `14.2.2` | `8 / 9` | `6 / 8` | `52` | `178` | `173 / 197` | `24` | `442 ms` |
+| **Total** | **9 unmodified libraries** | **`423 / 466`** | **`262 / 428`** | **`3,054`** | **`10,092`** | **`11,681 / 11,858`** | **`177`** | **`42.18 s`** |
 
-## Running on your own design system
+## Running on your own design system (with a custom spec oracle)
 
 ```csharp
 using XamlHeadless.Core;
@@ -64,6 +76,17 @@ using var engine = new HeadlessMauiEngine();
 var options = HeadlessRenderOptions.ForMaui(PlatformProfileKind.MauiAndroid, 360, 180, 1.0).InCiHashMode();
 engine.ConfigureEnvironment(options, [new MyDesignSystemResources()]);
 
+var modelOptions = ModelTestOptions.Exhaustive(specOracle: (instance, state, artifact) =>
+{
+    if (state.Assignments.TryGetValue("IsDanger", out var v) && v is true
+        && instance is Microsoft.Maui.Controls.VisualElement ve
+        && ve.BackgroundColor != MyTokens.DangerFill)
+    {
+        return [$"Expected DangerFill in IsDanger=true, got {ve.BackgroundColor}"];
+    }
+    return [];
+});
+
 var report = LibraryModelTestRunner.RunForAssembly(
     libraryName: "MyDesignSystem",
     assembly: typeof(MyPrimaryButton).Assembly,
@@ -71,12 +94,12 @@ var report = LibraryModelTestRunner.RunForAssembly(
     baseControlType: typeof(Microsoft.Maui.Controls.View),
     renderState: (instance, state, sceneId) =>
         engine.RenderView("MyDesignSystem", sceneId, (Microsoft.Maui.Controls.View)instance, options, "output"),
-    maxStatesPerComponent: 12,
     applyVisualState: (instance, stateName) =>
     {
         if (instance is Microsoft.Maui.Controls.VisualElement ve)
             HeadlessMauiEngine.GoToVisualState(ve, stateName);
-    });
+    },
+    testOptions: modelOptions);
 
-Console.WriteLine($"{report.RenderedComponents} components, {report.TotalStatesRendered} states in {report.TotalElapsedMs:F0} ms");
+Console.WriteLine($"{report.RenderedComponents} components ({report.ExhaustiveComponents} exhaustive), {report.LiveInstanceTransitions} live transitions, {report.OracleChecksPassed}/{report.OracleChecksTotal} oracle checks in {report.TotalElapsedMs:F0} ms");
 ```

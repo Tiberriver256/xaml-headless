@@ -295,7 +295,12 @@ public sealed class ModelBasedTestingTests : IDisposable
             maxStatesPerComponent: 4,
             excludePredicate: t => t != typeof(RangeAnchoredControl) && t != typeof(ThrowingCtorMauiControl),
             applyVisualState: (_, stateName) => appliedVsmStates.Add(stateName),
-            prepareInstance: _ => preparedCount++);
+            prepareInstance: _ => preparedCount++,
+            testOptions: new ModelTestOptions(
+                MaxStatesPerComponent: 4,
+                CheckPropertyConformance: true,
+                CheckRoundTripVisualInvariance: false,
+                CheckCommutativity: false));
 
         Assert.Equal("AssemblyDiscoveryTest", report.LibraryName);
         Assert.Equal(typeof(RangeAnchoredControl).Assembly.GetName().Name, report.AssemblyName);
@@ -307,7 +312,7 @@ public sealed class ModelBasedTestingTests : IDisposable
         Assert.True(report.TotalAxes >= 8);
         Assert.True(report.TotalRawStateSpace > 0);
         Assert.True(report.AvgMsPerState >= 0);
-        Assert.True(preparedCount >= 4);
+        Assert.True(preparedCount >= 2);
         Assert.NotEmpty(appliedVsmStates);
 
         var ctorSkipped = Assert.Single(report.Components, c => c.ComponentName == nameof(ThrowingCtorMauiControl));
@@ -323,6 +328,288 @@ public sealed class ModelBasedTestingTests : IDisposable
         Assert.True(rangeComp.DistinctDigests >= 1);
         Assert.True(rangeComp.ElapsedMs >= 0);
         Assert.Null(rangeComp.SkipOrErrorReason);
+    }
+
+    [Fact]
+    public void StatefulWalker_ReusesSameLiveInstance_AndTriesEveryInputInEveryState()
+    {
+        using var engine = new HeadlessMauiEngine();
+        var options = HeadlessRenderOptions.ForMaui(PlatformProfileKind.MauiAndroid, 240, 120, 1.0).InCiHashMode();
+        engine.ConfigureEnvironment(options);
+
+        var machine = ComponentStateMachineBuilder.Build(
+            typeof(TwoFlagCleanButton),
+            maxStatesPerComponent: int.MaxValue,
+            tryEveryInputInEveryState: true);
+
+        Assert.True(machine.IsExhaustive);
+        Assert.Equal(4, machine.States.Count);
+        // 4 states * 2 single-axis inputs per state = 8 directed transitions
+        Assert.Equal(8, machine.Transitions.Count);
+        Assert.Equal(8, machine.TotalPossibleEdges);
+
+        var testOpts = ModelTestOptions.Exhaustive() with
+        {
+            CheckCommutativity = false,
+            CheckRoundTripVisualInvariance = false
+        };
+
+        TwoFlagCleanButton.ResetCounters();
+        var report = LibraryModelTestRunner.RunForTypes(
+            libraryName: "StatefulWalkTest",
+            assemblyName: typeof(TwoFlagCleanButton).Assembly.GetName().Name!,
+            framework: ".NET MAUI",
+            candidateTypes: [typeof(TwoFlagCleanButton)],
+            baseControlType: typeof(Microsoft.Maui.Controls.View),
+            renderState: (instance, _, sceneId) => engine.RenderView("MBT", sceneId, (Microsoft.Maui.Controls.View)instance, options, _tempDir),
+            testOptions: testOpts);
+
+        // Must have constructed only 1 live instance for the entire stateful walk (not 1 per state!)
+        Assert.Equal(1, TwoFlagCleanButton.InstancesCreated);
+        Assert.Equal(1, report.ExhaustiveComponents);
+        Assert.Equal(0, report.BoundedComponents);
+        Assert.True(report.LiveInstanceTransitions >= 8);
+        Assert.Equal(0, report.OracleViolationCount);
+        var comp = Assert.Single(report.Components);
+        Assert.True(comp.IsExhaustive);
+        Assert.True(comp.LiveInstanceTransitions >= 8);
+        Assert.True(comp.PropertyChecksTotal >= 8);
+        Assert.Equal(comp.PropertyChecksTotal, comp.PropertyChecksPassed);
+    }
+
+    [Fact]
+    public void PropertyConformanceOracle_DetectsSilentlyIgnoredSetter()
+    {
+        using var engine = new HeadlessMauiEngine();
+        var options = HeadlessRenderOptions.ForMaui(PlatformProfileKind.MauiAndroid, 240, 120, 1.0).InCiHashMode();
+        engine.ConfigureEnvironment(options);
+
+        var report = LibraryModelTestRunner.RunForTypes(
+            libraryName: "PropConformanceTest",
+            assemblyName: typeof(IgnoredSetterButton).Assembly.GetName().Name!,
+            framework: ".NET MAUI",
+            candidateTypes: [typeof(IgnoredSetterButton)],
+            baseControlType: typeof(Microsoft.Maui.Controls.View),
+            renderState: (instance, _, sceneId) => engine.RenderView("MBT", sceneId, (Microsoft.Maui.Controls.View)instance, options, _tempDir),
+            testOptions: new ModelTestOptions(
+                MaxStatesPerComponent: 8,
+                CheckPropertyConformance: true,
+                CheckRoundTripVisualInvariance: false,
+                CheckCommutativity: false));
+
+        Assert.True(report.OracleViolationCount >= 1);
+        Assert.Contains(report.Violations!, v =>
+            v.Kind == ModelOracleKind.PropertyConformance
+            && v.ComponentName == nameof(IgnoredSetterButton)
+            && v.Message.Contains(nameof(IgnoredSetterButton.IsCompact), StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void RoundTripVisualOracle_DetectsDirtyStateLeak_OnAtoBtoA()
+    {
+        using var engine = new HeadlessMauiEngine();
+        var options = HeadlessRenderOptions.ForMaui(PlatformProfileKind.MauiAndroid, 240, 120, 1.0).InCiHashMode();
+        engine.ConfigureEnvironment(options);
+
+        var report = LibraryModelTestRunner.RunForTypes(
+            libraryName: "RoundTripTest",
+            assemblyName: typeof(DirtyStateLeakButton).Assembly.GetName().Name!,
+            framework: ".NET MAUI",
+            candidateTypes: [typeof(DirtyStateLeakButton)],
+            baseControlType: typeof(Microsoft.Maui.Controls.View),
+            renderState: (instance, _, sceneId) => engine.RenderView("MBT", sceneId, (Microsoft.Maui.Controls.View)instance, options, _tempDir),
+            testOptions: new ModelTestOptions(
+                MaxStatesPerComponent: 8,
+                CheckPropertyConformance: true,
+                CheckRoundTripVisualInvariance: true,
+                MaxRoundTripChecksPerComponent: 4,
+                CheckCommutativity: false));
+
+        var comp = Assert.Single(report.Components);
+        Assert.True(comp.RoundTripChecksTotal >= 1);
+        Assert.True(comp.RoundTripChecksPassed < comp.RoundTripChecksTotal);
+        Assert.Contains(report.Violations!, v =>
+            v.Kind == ModelOracleKind.RoundTripVisualInvariance
+            && v.ComponentName == nameof(DirtyStateLeakButton));
+    }
+
+    [Fact]
+    public void CommutativityOracle_DetectsOrderDependentVisualMutation_ABvsBA()
+    {
+        using var engine = new HeadlessMauiEngine();
+        var options = HeadlessRenderOptions.ForMaui(PlatformProfileKind.MauiAndroid, 240, 120, 1.0).InCiHashMode();
+        engine.ConfigureEnvironment(options);
+
+        var report = LibraryModelTestRunner.RunForTypes(
+            libraryName: "CommutativityTest",
+            assemblyName: typeof(OrderDependentButton).Assembly.GetName().Name!,
+            framework: ".NET MAUI",
+            candidateTypes: [typeof(OrderDependentButton)],
+            baseControlType: typeof(Microsoft.Maui.Controls.View),
+            renderState: (instance, _, sceneId) => engine.RenderView("MBT", sceneId, (Microsoft.Maui.Controls.View)instance, options, _tempDir),
+            testOptions: new ModelTestOptions(
+                MaxStatesPerComponent: 8,
+                CheckPropertyConformance: false,
+                CheckRoundTripVisualInvariance: false,
+                CheckCommutativity: true,
+                MaxCommutativityPairsPerComponent: 4));
+
+        var comp = Assert.Single(report.Components);
+        Assert.True(comp.CommutativityChecksTotal >= 1);
+        Assert.True(comp.CommutativityChecksPassed < comp.CommutativityChecksTotal);
+        Assert.Contains(report.Violations!, v =>
+            v.Kind == ModelOracleKind.Commutativity
+            && v.ComponentName == nameof(OrderDependentButton));
+    }
+
+    [Fact]
+    public void SpecOracle_VerifiesCustomDesignSystemModel_AtEveryStep()
+    {
+        using var engine = new HeadlessMauiEngine();
+        var options = HeadlessRenderOptions.ForMaui(PlatformProfileKind.MauiAndroid, 240, 120, 1.0).InCiHashMode();
+        engine.ConfigureEnvironment(options);
+
+        var report = LibraryModelTestRunner.RunForTypes(
+            libraryName: "SpecOracleTest",
+            assemblyName: typeof(TwoFlagCleanButton).Assembly.GetName().Name!,
+            framework: ".NET MAUI",
+            candidateTypes: [typeof(TwoFlagCleanButton)],
+            baseControlType: typeof(Microsoft.Maui.Controls.View),
+            renderState: (instance, _, sceneId) => engine.RenderView("MBT", sceneId, (Microsoft.Maui.Controls.View)instance, options, _tempDir),
+            testOptions: new ModelTestOptions(
+                MaxStatesPerComponent: 8,
+                CheckPropertyConformance: true,
+                CheckRoundTripVisualInvariance: false,
+                CheckCommutativity: false,
+                SpecOracle: (instance, state, artifact) =>
+                {
+                    if (state.Assignments.TryGetValue(nameof(TwoFlagCleanButton.IsDanger), out var v) && v is true)
+                    {
+                        var btn = (TwoFlagCleanButton)instance;
+                        if (btn.BackgroundColor != Microsoft.Maui.Graphics.Colors.Purple)
+                            return [$"Expected Purple background in IsDanger=true, got {btn.BackgroundColor}"];
+                    }
+                    return [];
+                }));
+
+        Assert.Contains(report.Violations!, v =>
+            v.Kind == ModelOracleKind.SpecOracle
+            && v.Message.Contains("Expected Purple background", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void CoverageReporting_DistinguishesExhaustiveVsBoundedComponents()
+    {
+        using var engine = new HeadlessMauiEngine();
+        var options = HeadlessRenderOptions.ForMaui(PlatformProfileKind.MauiAndroid, 240, 120, 1.0).InCiHashMode();
+        engine.ConfigureEnvironment(options);
+
+        var report = LibraryModelTestRunner.RunForTypes(
+            libraryName: "ExhaustiveVsBoundedTest",
+            assemblyName: typeof(TwoFlagCleanButton).Assembly.GetName().Name!,
+            framework: ".NET MAUI",
+            candidateTypes: [typeof(TwoFlagCleanButton), typeof(HighDimensionalMauiControl)],
+            baseControlType: typeof(Microsoft.Maui.Controls.View),
+            renderState: (instance, _, sceneId) => engine.RenderView("MBT", sceneId, (Microsoft.Maui.Controls.View)instance, options, _tempDir),
+            testOptions: new ModelTestOptions(
+                MaxStatesPerComponent: 8,
+                CheckPropertyConformance: true,
+                CheckRoundTripVisualInvariance: false,
+                CheckCommutativity: false));
+
+        Assert.Equal(1, report.ExhaustiveComponents);
+        Assert.Equal(1, report.BoundedComponents);
+        Assert.True(report.Components.Single(c => c.ComponentName == nameof(TwoFlagCleanButton)).IsExhaustive);
+        Assert.False(report.Components.Single(c => c.ComponentName == nameof(HighDimensionalMauiControl)).IsExhaustive);
+    }
+}
+
+public sealed class TwoFlagCleanButton : Microsoft.Maui.Controls.Button
+{
+    public static int InstancesCreated;
+    public static void ResetCounters() => InstancesCreated = 0;
+
+    private bool _isDanger;
+    public bool IsDanger
+    {
+        get => _isDanger;
+        set
+        {
+            _isDanger = value;
+            BackgroundColor = value ? Microsoft.Maui.Graphics.Colors.Crimson : Microsoft.Maui.Graphics.Colors.DodgerBlue;
+        }
+    }
+
+    public TwoFlagCleanButton()
+    {
+        Interlocked.Increment(ref InstancesCreated);
+        Text = "Action";
+        BackgroundColor = Microsoft.Maui.Graphics.Colors.DodgerBlue;
+    }
+}
+
+public sealed class IgnoredSetterButton : Microsoft.Maui.Controls.Button
+{
+    public bool IsCompact
+    {
+        get => false;
+        set { /* Intentional bug: silently ignores setter */ }
+    }
+
+    public IgnoredSetterButton() => Text = "Ignored";
+}
+
+public sealed class DirtyStateLeakButton : Microsoft.Maui.Controls.Button
+{
+    private bool _isHighlighted;
+    public bool IsHighlighted
+    {
+        get => _isHighlighted;
+        set
+        {
+            _isHighlighted = value;
+            if (value)
+                BackgroundColor = Microsoft.Maui.Graphics.Colors.Crimson;
+            // Intentional bug: forgets to restore BackgroundColor when set back to false!
+        }
+    }
+
+    public DirtyStateLeakButton()
+    {
+        Text = "Leak";
+        BackgroundColor = Microsoft.Maui.Graphics.Colors.DodgerBlue;
+    }
+}
+
+public sealed class OrderDependentButton : Microsoft.Maui.Controls.Button
+{
+    private bool _flagA;
+    private bool _flagB;
+
+    public bool FlagA
+    {
+        get => _flagA;
+        set
+        {
+            _flagA = value;
+            if (value) BackgroundColor = Microsoft.Maui.Graphics.Colors.RoyalBlue;
+        }
+    }
+
+    public bool FlagB
+    {
+        get => _flagB;
+        set
+        {
+            _flagB = value;
+            if (value) BackgroundColor = Microsoft.Maui.Graphics.Colors.ForestGreen;
+        }
+    }
+
+    public OrderDependentButton()
+    {
+        Text = "Order";
+        BackgroundColor = Microsoft.Maui.Graphics.Colors.Gray;
     }
 }
 

@@ -15,17 +15,21 @@ Directory.CreateDirectory(tempDir);
 
 if (timeToTestOnly)
 {
-    Console.WriteLine("Running Reflection-Based Model-Based Testing (Time to Test across 9 Libraries)...");
-    Console.WriteLine($"  {"Library",-24} {"Fw",-10} {"Disc",5} {"Built",5} {"Rend",5} {"Axes",5} {"States",7} {"Trans",6} {"Digests",7} {"Fail",5} {"Time to Test",13}");
-    Console.WriteLine("  " + new string('-', 104));
-    var reports = TimeToTestRunner.RunAllLibraries(tempDir, maxStatesPerComponent: 12, onLibraryCompleted: r =>
+    int maxStates = args.Contains("--exhaustive", StringComparer.OrdinalIgnoreCase) ? int.MaxValue : 12;
+    Console.WriteLine($"Running Stateful Model-Based Testing (Time to Test across 9 Libraries, cap={(maxStates == int.MaxValue ? "exhaustive" : maxStates.ToString())})...");
+    Console.WriteLine($"  {"Library",-24} {"Fw",-10} {"Rend/Disc",9} {"Exh/Built",9} {"States",7} {"LiveTr",7} {"Oracles",11} {"Viol",5} {"Time to Test",13}");
+    Console.WriteLine("  " + new string('-', 103));
+    var reports = TimeToTestRunner.RunAllLibraries(tempDir, maxStatesPerComponent: maxStates, onLibraryCompleted: r =>
     {
         string elapsed = r.TotalElapsedMs >= 1000 ? $"{r.TotalElapsedMs / 1000.0:F2}s" : $"{r.TotalElapsedMs:F0}ms";
-        Console.WriteLine($"  {r.LibraryName,-24} {r.Framework,-10} {r.DiscoveredComponents,5} {r.ConstructibleComponents,5} {r.RenderedComponents,5} {r.TotalAxes,5} {r.TotalStatesRendered,7} {r.TotalTransitionsExecuted,6} {r.DistinctVisualDigests,7} {r.FailedRenders,5} {elapsed,13}");
+        string rendDisc = $"{r.RenderedComponents}/{r.DiscoveredComponents}";
+        string exhBuilt = $"{r.ExhaustiveComponents}/{r.ConstructibleComponents}";
+        string oracles = $"{r.OracleChecksPassed}/{r.OracleChecksTotal}";
+        Console.WriteLine($"  {r.LibraryName,-24} {r.Framework,-10} {rendDisc,9} {exhBuilt,9} {r.TotalStatesRendered,7} {r.LiveInstanceTransitions,7} {oracles,11} {r.OracleViolationCount,5} {elapsed,13}");
         Console.Out.Flush();
     });
     double totalSec = reports.Sum(r => r.TotalElapsedMs) / 1000.0;
-    Console.WriteLine($"  => Total across 9 libraries: {reports.Sum(r => r.RenderedComponents)} components, {reports.Sum(r => r.TotalStatesRendered)} states, {reports.Sum(r => r.TotalTransitionsExecuted)} transitions in {totalSec:F2}s");
+    Console.WriteLine($"  => Total: {reports.Sum(r => r.RenderedComponents)}/{reports.Sum(r => r.DiscoveredComponents)} components ({reports.Sum(r => r.ExhaustiveComponents)} exhaustive, {reports.Sum(r => r.BoundedComponents)} bounded), {reports.Sum(r => r.TotalStatesRendered)} states, {reports.Sum(r => r.LiveInstanceTransitions)} live transitions, {reports.Sum(r => r.OracleChecksPassed)}/{reports.Sum(r => r.OracleChecksTotal)} oracle checks passed ({reports.Sum(r => r.OracleViolationCount)} violations) in {totalSec:F2}s");
     return reports.All(r => r.RenderedComponents > 0) ? 0 : 1;
 }
 
@@ -125,20 +129,20 @@ foreach (var a in ilAudits)
 // -------------------------------------------------------------------------
 // PILLAR 5: Reflection-Based Model-Based Testing ("Time to Test" across all 9 Libraries)
 // -------------------------------------------------------------------------
-Console.WriteLine("\n[5/5] Running Reflection-Based Model-Based Testing (Time to Test across 9 Libraries)...");
+Console.WriteLine("\n[5/5] Running Stateful Model-Based Testing (Time to Test across 9 Libraries)...");
 var timeToTestReports = TimeToTestRunner.RunAllLibraries(tempDir, maxStatesPerComponent: 12);
-Console.WriteLine($"  {"Library",-24} {"Fw",-10} {"Disc",5} {"Built",5} {"Rend",5} {"Axes",5} {"States",7} {"Trans",6} {"Digests",7} {"Fail",5} {"Time to Test",13}");
-Console.WriteLine("  " + new string('-', 104));
+Console.WriteLine($"  {"Library",-24} {"Fw",-10} {"Rend/Disc",9} {"Exh/Built",9} {"States",7} {"LiveTr",7} {"Oracles",11} {"Viol",5} {"Time to Test",13}");
+Console.WriteLine("  " + new string('-', 103));
 foreach (var r in timeToTestReports)
 {
     string elapsed = r.TotalElapsedMs >= 1000 ? $"{r.TotalElapsedMs / 1000.0:F2}s" : $"{r.TotalElapsedMs:F0}ms";
-    Console.WriteLine($"  {r.LibraryName,-24} {r.Framework,-10} {r.DiscoveredComponents,5} {r.ConstructibleComponents,5} {r.RenderedComponents,5} {r.TotalAxes,5} {r.TotalStatesRendered,7} {r.TotalTransitionsExecuted,6} {r.DistinctVisualDigests,7} {r.FailedRenders,5} {elapsed,13}");
+    string rendDisc = $"{r.RenderedComponents}/{r.DiscoveredComponents}";
+    string exhBuilt = $"{r.ExhaustiveComponents}/{r.ConstructibleComponents}";
+    string oracles = $"{r.OracleChecksPassed}/{r.OracleChecksTotal}";
+    Console.WriteLine($"  {r.LibraryName,-24} {r.Framework,-10} {rendDisc,9} {exhBuilt,9} {r.TotalStatesRendered,7} {r.LiveInstanceTransitions,7} {oracles,11} {r.OracleViolationCount,5} {elapsed,13}");
 }
 double totalMbtSec = timeToTestReports.Sum(r => r.TotalElapsedMs) / 1000.0;
-int totalMbtComponents = timeToTestReports.Sum(r => r.RenderedComponents);
-int totalMbtStates = timeToTestReports.Sum(r => r.TotalStatesRendered);
-int totalMbtTransitions = timeToTestReports.Sum(r => r.TotalTransitionsExecuted);
-Console.WriteLine($"  => Total across 9 libraries: {totalMbtComponents} components, {totalMbtStates} states rendered, {totalMbtTransitions} transitions in {totalMbtSec:F2}s");
+Console.WriteLine($"  => Total: {timeToTestReports.Sum(r => r.RenderedComponents)}/{timeToTestReports.Sum(r => r.DiscoveredComponents)} components ({timeToTestReports.Sum(r => r.ExhaustiveComponents)} exhaustive, {timeToTestReports.Sum(r => r.BoundedComponents)} bounded), {timeToTestReports.Sum(r => r.TotalStatesRendered)} states, {timeToTestReports.Sum(r => r.LiveInstanceTransitions)} live transitions, {timeToTestReports.Sum(r => r.OracleChecksPassed)}/{timeToTestReports.Sum(r => r.OracleChecksTotal)} oracle checks passed ({timeToTestReports.Sum(r => r.OracleViolationCount)} violations) in {totalMbtSec:F2}s");
 
 // Save structured JSON report
 var reportPayload = new

@@ -196,13 +196,13 @@ var (artifact, layoutTree) = engine.RenderViewWithTree(
 
 Measured results on Linux x64:
 
-- 27 of 27 xUnit property-based, differential (WPF vs MAUI, warm vs ephemeral, pooled vs fresh, 4-core parallel vs sequential), model-based FSM, and behavioral coverage tests pass in 7 seconds.
-- Coverlet line coverage: `XamlHeadless.Core` 100.0% (418/418), `XamlHeadless.Diagnostics` 96.6% (1,184/1,226), `XamlHeadless.Wpf` 93.3% (1,088/1,166), `XamlHeadless.Maui` 86.8% (3,924/4,520).
+- 33 of 33 xUnit property-based, differential (WPF vs MAUI, warm vs ephemeral, pooled vs fresh, 4-core parallel vs sequential), stateful model-based FSM, and behavioral coverage tests pass in 6 seconds.
+- Coverlet line coverage: `XamlHeadless.Core` 100.0% (418/418), `XamlHeadless.Diagnostics` 94.9% (1,704/1,796), `XamlHeadless.Wpf` 93.2% (1,076/1,154), `XamlHeadless.Maui` 86.8% (3,924/4,520).
 - 30 of 30 conformance tests pass (18 MAUI and 12 WPF), including 5 consecutive bit-exact SHA-256 runs.
 - 17 of 17 real scenes across 9 unmodified libraries pass with 100.0% engine coverage, 1,743 visual nodes, 717 leaves, 0 errors, and 0 warnings.
 - 3 of 3 controlled fault-injection proofs catch `DS003`, `ASY001`, and `RND002`.
 - 10 hot rendering methods pass compiled IL auditing with 0 `box` opcodes.
-- Model-based testing traverses 418 components, 3,009 rendered states, and 2,591 transitions across all 9 unmodified libraries in 23.05 seconds.
+- Stateful model-based testing traverses 423 components (262 exhaustive and 166 bounded), 3,054 states, 10,092 live-instance transitions, and 11,858 oracle checks across all 9 unmodified libraries in 42.18 seconds.
 - 150+ exported Win32 C functions intercept 25 live calls across 15 unique Win32 APIs during verification.
 
 ## Benchmarks
@@ -225,7 +225,7 @@ Measured in `Release` mode on Linux x64 (`.NET 10.0.15`, 4 vCPUs, no GPU):
 | [Native Win32 shim](docs/win32-shim.md) | `libwin32headless.so`, `DllImportResolver`, 15 intercepted DLLs, live telemetry, and adding exports. |
 | [.NET MAUI platform profiles](docs/maui-platform-profiles.md) | Windows, Android, and iOS metric table, `OnPlatform`, `AppThemeBinding`, and 6-cell matrix testing. |
 | [Fault attribution](docs/fault-attribution.md) | Diagnostic codes (`RND*`, `ASY*`, `DS*`), decision flow, conformance tests, and fault-injection proofs. |
-| [Model-based testing](docs/model-based-testing.md) | Reflection-based component FSM discovery, state-space coverage, async-void containment, and Time to test. |
+| [Model-based testing](docs/model-based-testing.md) | Stateful live-instance FSM walks, step-by-step oracles (`PropertyConformance`, `RoundTripVisualInvariance`, `Commutativity`, `SpecOracle`), and Time to test. |
 | [Onboarding a design system](docs/onboarding-design-system.md) | C# integration examples, SHA-256 lockfile CI gates, custom font bundling, and troubleshooting. |
 | [Benchmarks and profiling](docs/benchmarks.md) | Optimization deltas, `RenderPhaseTimings` fields, and CI runner capacity math. |
 | [API reference](docs/api-reference.md) | Public types and method signatures across all four projects. |
@@ -233,22 +233,22 @@ Measured in `Release` mode on Linux x64 (`.NET 10.0.15`, 4 vCPUs, no GPU):
 
 ## Time to test
 
-`LibraryModelTestRunner` and `ComponentStateMachineBuilder` reflect over every public component type in an unmodified WPF or .NET MAUI assembly, reverse-engineer a finite state machine from its boolean properties, enum properties, and `[TemplateVisualState]` metadata, render every discovered state in CI hash mode (`360x180`, up to 12 states per component with 100% axis-value coverage), and time the full library run. See [Model-based testing](docs/model-based-testing.md) or reproduce with `dotnet run --project src/XamlHeadless.Verification/XamlHeadless.Verification.csproj -c Release --no-build -- --time-to-test`.
+`LibraryModelTestRunner` and `ComponentStateMachineBuilder` reflect over every public component in an unmodified WPF or .NET MAUI assembly, reverse-engineer a finite state machine from its boolean properties, enum properties, and `[TemplateVisualState]` metadata, walk transitions on the same live control instance (trying every input in every visited state), and verify three built-in step-by-step oracles (`PropertyConformance`, `RoundTripVisualInvariance`, and `Commutativity`, plus an optional pluggable `SpecOracle` for design-system definitions). See [Model-based testing](docs/model-based-testing.md) or reproduce with `dotnet run --project src/XamlHeadless.Verification/XamlHeadless.Verification.csproj -c Release --no-build -- --time-to-test` (add `--exhaustive` to remove the 12-state cap).
 
-Measured in `Release` mode on Linux x64 (`.NET 10.0.15`, 4 vCPUs, no GPU):
+Measured in `Release` mode on Linux x64 (`.NET 10.0.15`, 4 vCPUs, `360x180` CI hash mode, 12-state cap per component with exhaustive coverage reported explicitly):
 
-| Framework | Library | Version | Components (rendered / discovered) | State axes | States | Transitions | Distinct digests | Time to test |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| WPF | [WPF-UI (`Wpf.Ui`)](https://github.com/lepoco/wpfui) | `4.3.0` | `63 / 68` | `194` | `434` | `371` | `153` | `3.76 s` |
-| WPF | [MaterialDesignInXAML](https://github.com/MaterialDesignInXAML/MaterialDesignInXamlToolkit) | `5.4.0` | `41 / 44` | `134` | `292` | `251` | `69` | `4.85 s` |
-| WPF | [MahApps.Metro](https://github.com/MahApps/MahApps.Metro) and ControlzEx | `3.0.0` | `69 / 78` | `344` | `517` | `448` | `114` | `5.00 s` |
-| WPF | [HandyControl](https://github.com/HandyOrg/HandyControl) | `3.5.1` | `117 / 124` | `290` | `679` | `562` | `171` | `4.88 s` |
-| WPF | [ModernWpfUI](https://github.com/Kinnara/ModernWpf) | `0.9.6` | `39 / 44` | `145` | `279` | `240` | `41` | `2.34 s` |
-| .NET MAUI | [UraniumUI.Material](https://github.com/enisn/UraniumUI) and MaterialSymbols | `3.0.0` | `20 / 24` | `75` | `175` | `155` | `43` | `610 ms` |
-| .NET MAUI | [AlohaKit](https://github.com/jsuarezruiz/AlohaKit) | `1.0.100` | `18 / 20` | `75` | `116` | `98` | `47` | `155 ms` |
-| .NET MAUI | [Syncfusion.Maui.Toolkit](https://github.com/syncfusion/maui-toolkit) | `1.0.13` | `43 / 55` | `293` | `465` | `422` | `80` | `1.38 s` |
-| .NET MAUI | [CommunityToolkit.Maui](https://github.com/CommunityToolkit/Maui) and SkiaSharp | `14.2.2` | `8 / 9` | `21` | `52` | `44` | `14` | `78 ms` |
-| **Total** | **9 unmodified MIT libraries** | | **`418 / 466`** | **`1,571`** | **`3,009`** | **`2,591`** | **`732`** | **`23.05 s`** |
+| Framework | Library | Version | Components (rendered / discovered) | Exhaustive / constructible | States | Live transitions | Oracle checks (passed / total) | Violations | Time to test |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| WPF | [WPF-UI (`Wpf.Ui`)](https://github.com/lepoco/wpfui) | `4.3.0` | `63 / 68` | `40 / 65` | `438` | `1,762` | `1,906 / 1,934` | `28` | `9.78 s` |
+| WPF | [MaterialDesignInXAML](https://github.com/MaterialDesignInXAML/MaterialDesignInXamlToolkit) | `5.4.0` | `42 / 44` | `28 / 42` | `305` | `1,033` | `1,093 / 1,115` | `22` | `8.77 s` |
+| WPF | [MahApps.Metro](https://github.com/MahApps/MahApps.Metro) and ControlzEx | `3.0.0` | `69 / 78` | `40 / 69` | `517` | `1,438` | `1,894 / 1,934` | `40` | `7.13 s` |
+| WPF | [HandyControl](https://github.com/HandyOrg/HandyControl) | `3.5.1` | `119 / 124` | `91 / 119` | `682` | `2,262` | `2,474 / 2,490` | `16` | `8.36 s` |
+| WPF | [ModernWpfUI](https://github.com/Kinnara/ModernWpf) | `0.9.6` | `40 / 44` | `24 / 41` | `290` | `957` | `1,035 / 1,046` | `11` | `3.68 s` |
+| .NET MAUI | [UraniumUI.Material](https://github.com/enisn/UraniumUI) and MaterialSymbols | `3.0.0` | `21 / 24` | `10 / 21` | `187` | `636` | `753 / 762` | `9` | `1.41 s` |
+| .NET MAUI | [AlohaKit](https://github.com/jsuarezruiz/AlohaKit) | `1.0.100` | `18 / 20` | `13 / 19` | `118` | `345` | `404 / 408` | `4` | `387 ms` |
+| .NET MAUI | [Syncfusion.Maui.Toolkit](https://github.com/syncfusion/maui-toolkit) | `1.0.13` | `43 / 55` | `10 / 44` | `465` | `1,481` | `1,949 / 1,972` | `23` | `2.22 s` |
+| .NET MAUI | [CommunityToolkit.Maui](https://github.com/CommunityToolkit/Maui) and SkiaSharp | `14.2.2` | `8 / 9` | `6 / 8` | `52` | `178` | `173 / 197` | `24` | `442 ms` |
+| **Total** | **9 unmodified MIT libraries** | | **`423 / 466`** | **`262 / 428`** | **`3,054`** | **`10,092`** | **`11,681 / 11,858`** | **`177`** | **`42.18 s`** |
 
 ## Known limits
 

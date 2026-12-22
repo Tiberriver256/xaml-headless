@@ -37,6 +37,7 @@ public static class TimeToTestRunner
             {
                 VirtualAnimationFrames = 16
             };
+        var modelOptions = CreateModelTestOptions(maxStatesPerComponent);
 
         var libraries = new (string Name, Assembly Asm, Func<IEnumerable<Microsoft.Maui.Controls.ResourceDictionary>>? Resources)[]
         {
@@ -83,7 +84,8 @@ public static class TimeToTestRunner
                     TrySetStringProp(instance, "Text", "Sample");
                     TrySetStringProp(instance, "Title", "Title");
                     TrySetStringProp(instance, "Placeholder", "Input");
-                });
+                },
+                testOptions: modelOptions);
 
             reports.Add(report);
             onLibraryCompleted?.Invoke(report);
@@ -99,6 +101,7 @@ public static class TimeToTestRunner
     {
         var reports = new List<LibraryTimeToTestReport>(5);
         var options = HeadlessRenderOptions.ForWpf(360, 180, 1.0, TargetTheme.Light).InCiHashMode();
+        var modelOptions = CreateModelTestOptions(maxStatesPerComponent);
 
         var libraries = new (string Name, Assembly Asm, Action<HeadlessWpfEngine> LoadResources)[]
         {
@@ -149,7 +152,8 @@ public static class TimeToTestRunner
                         cc.Content = instance.GetType().Name;
                     TrySetStringProp(instance, "Text", "Sample");
                     TrySetStringProp(instance, "Header", "Header");
-                });
+                },
+                testOptions: modelOptions);
 
             reports.Add(report);
             onLibraryCompleted?.Invoke(report);
@@ -157,6 +161,15 @@ public static class TimeToTestRunner
 
         return reports;
     }
+
+    private static ModelTestOptions CreateModelTestOptions(int maxStatesPerComponent) => new(
+        MaxStatesPerComponent: maxStatesPerComponent,
+        TryEveryInputInEveryState: true,
+        CheckPropertyConformance: true,
+        CheckRoundTripVisualInvariance: true,
+        MaxRoundTripChecksPerComponent: 3,
+        CheckCommutativity: true,
+        MaxCommutativityPairsPerComponent: 2);
 
     private static void TrySetStringProp(object target, string propName, string value)
     {

@@ -11,6 +11,47 @@ public enum StateAxisKind
     VisualState
 }
 
+public enum ModelOracleKind
+{
+    PropertyConformance,
+    RoundTripVisualInvariance,
+    Commutativity,
+    SpecOracle,
+    RuntimeFault
+}
+
+public sealed record ModelOracleViolation(
+    ModelOracleKind Kind,
+    string ComponentName,
+    int StateId,
+    string Transition,
+    string Message
+);
+
+public sealed record ModelTestOptions(
+    int MaxStatesPerComponent = 12,
+    bool TryEveryInputInEveryState = false,
+    bool CheckPropertyConformance = true,
+    bool CheckRoundTripVisualInvariance = true,
+    int MaxRoundTripChecksPerComponent = 3,
+    bool CheckCommutativity = true,
+    int MaxCommutativityPairsPerComponent = 2,
+    Func<object, ComponentState, RenderArtifact, IReadOnlyList<string>>? SpecOracle = null
+)
+{
+    public static ModelTestOptions Exhaustive(
+        Func<object, ComponentState, RenderArtifact, IReadOnlyList<string>>? specOracle = null)
+        => new(
+            MaxStatesPerComponent: int.MaxValue,
+            TryEveryInputInEveryState: true,
+            CheckPropertyConformance: true,
+            CheckRoundTripVisualInvariance: true,
+            MaxRoundTripChecksPerComponent: int.MaxValue,
+            CheckCommutativity: true,
+            MaxCommutativityPairsPerComponent: int.MaxValue,
+            SpecOracle: specOracle);
+}
+
 public sealed record StateAxis(
     string Name,
     StateAxisKind Kind,
@@ -38,7 +79,9 @@ public sealed record ComponentStateMachine(
     IReadOnlyList<StateAxis> Axes,
     IReadOnlyList<ComponentState> States,
     IReadOnlyList<StateTransition> Transitions,
-    long RawStateSpaceSize
+    long RawStateSpaceSize,
+    bool IsExhaustive = false,
+    int TotalPossibleEdges = 0
 );
 
 public sealed record ComponentModelResult(
@@ -50,7 +93,16 @@ public sealed record ComponentModelResult(
     int DistinctDigests,
     int FailedStates,
     double ElapsedMs,
-    string? SkipOrErrorReason = null
+    string? SkipOrErrorReason = null,
+    bool IsExhaustive = false,
+    int LiveInstanceTransitions = 0,
+    int PropertyChecksPassed = 0,
+    int PropertyChecksTotal = 0,
+    int RoundTripChecksPassed = 0,
+    int RoundTripChecksTotal = 0,
+    int CommutativityChecksPassed = 0,
+    int CommutativityChecksTotal = 0,
+    IReadOnlyList<ModelOracleViolation>? Violations = null
 );
 
 public sealed record LibraryTimeToTestReport(
@@ -68,7 +120,14 @@ public sealed record LibraryTimeToTestReport(
     int FailedRenders,
     double TotalElapsedMs,
     double AvgMsPerState,
-    IReadOnlyList<ComponentModelResult> Components
+    IReadOnlyList<ComponentModelResult> Components,
+    int ExhaustiveComponents = 0,
+    int BoundedComponents = 0,
+    int LiveInstanceTransitions = 0,
+    int OracleChecksPassed = 0,
+    int OracleChecksTotal = 0,
+    int OracleViolationCount = 0,
+    IReadOnlyList<ModelOracleViolation>? Violations = null
 );
 
 /// <summary>
@@ -94,7 +153,11 @@ public static class ComponentStateMachineBuilder
         "Topmost", "IsOpen", "IsDropDownOpen", "AutoReverse", "HasShadow"
     };
 
-    public static ComponentStateMachine Build(Type componentType, int maxStatesPerComponent = 24, object? defaultInstance = null)
+    public static ComponentStateMachine Build(
+        Type componentType,
+        int maxStatesPerComponent = 24,
+        object? defaultInstance = null,
+        bool tryEveryInputInEveryState = false)
     {
         if (maxStatesPerComponent < 1)
             throw new ArgumentOutOfRangeException(nameof(maxStatesPerComponent), "Must be >= 1.");
@@ -107,7 +170,9 @@ public static class ComponentStateMachineBuilder
 
         var axes = DiscoverAxes(componentType, defaultInstance);
         long rawSpace = ComputeRawStateSpace(axes);
-        var (states, transitions) = GenerateStatesAndTransitions(axes, rawSpace, maxStatesPerComponent);
+        var (states, transitions) = GenerateStatesAndTransitions(axes, rawSpace, maxStatesPerComponent, tryEveryInputInEveryState);
+        bool isExhaustive = states.Count == rawSpace;
+        int totalEdges = ComputeTotalPossibleEdges(axes, states.Count);
 
         return new ComponentStateMachine(
             ComponentType: componentType,
@@ -115,7 +180,26 @@ public static class ComponentStateMachineBuilder
             Axes: axes,
             States: states,
             Transitions: transitions,
-            RawStateSpaceSize: rawSpace);
+            RawStateSpaceSize: rawSpace,
+            IsExhaustive: isExhaustive,
+            TotalPossibleEdges: totalEdges);
+    }
+
+    internal static bool IsMinMaxPair(string axisA, string axisB)
+        => (axisA.StartsWith("Minimum", StringComparison.Ordinal) && axisB.StartsWith("Maximum", StringComparison.Ordinal))
+        || (axisA.StartsWith("Maximum", StringComparison.Ordinal) && axisB.StartsWith("Minimum", StringComparison.Ordinal));
+
+    private static int ComputeTotalPossibleEdges(IReadOnlyList<StateAxis> axes, int stateCount)
+    {
+        if (axes.Count == 0 || stateCount <= 0)
+            return 0;
+
+        long inputsPerState = 0;
+        foreach (var axis in axes)
+            inputsPerState += Math.Max(0, axis.Values.Count - 1);
+
+        long total = inputsPerState * stateCount;
+        return total > int.MaxValue ? int.MaxValue : (int)total;
     }
 
     private static List<StateAxis> DiscoverAxes(Type componentType, object? defaultInstance)
@@ -159,7 +243,6 @@ public static class ComponentStateMachineBuilder
                 var enumValues = Enum.GetValues(underlying).Cast<object>().Distinct().ToList();
                 if (enumValues.Count >= 2 && enumValues.Count <= 12)
                 {
-                    // Place the component's real initial value at index 0 so State 0 is the true initial state
                     if (initialVal is not null)
                     {
                         int idx = enumValues.FindIndex(v => Equals(v, initialVal));
@@ -221,7 +304,8 @@ public static class ComponentStateMachineBuilder
     private static (List<ComponentState> States, List<StateTransition> Transitions) GenerateStatesAndTransitions(
         IReadOnlyList<StateAxis> axes,
         long rawSpace,
-        int maxStates)
+        int maxStates,
+        bool tryEveryInputInEveryState)
     {
         var states = new List<ComponentState>();
         var transitions = new List<StateTransition>();
@@ -244,7 +328,7 @@ public static class ComponentStateMachineBuilder
                     string? vsm = ExtractVsmState(axes, copy);
                     string label = id == 0 ? "Default" : FormatLabel(copy);
                     states.Add(new ComponentState(id, label, copy, vsm));
-                    if (id > 0)
+                    if (!tryEveryInputInEveryState && id > 0)
                         transitions.Add(new StateTransition(id - 1, DescribeDelta(states[id - 1].Assignments, copy), id));
                     return;
                 }
@@ -257,6 +341,10 @@ public static class ComponentStateMachineBuilder
                 }
             }
             Recurse(0);
+
+            if (tryEveryInputInEveryState)
+                AddAllSingleInputEdges(axes, states, transitions);
+
             return (states, transitions);
         }
 
@@ -291,8 +379,7 @@ public static class ComponentStateMachineBuilder
             foreach (var (axisName, val) in pendingValues)
             {
                 bool IsMinMaxConflict(Dictionary<string, object> bucket)
-                    => (axisName.StartsWith("Minimum", StringComparison.Ordinal) && bucket.Any(kv => kv.Key.StartsWith("Maximum", StringComparison.Ordinal) && !Equals(kv.Value, baseline[kv.Key])))
-                    || (axisName.StartsWith("Maximum", StringComparison.Ordinal) && bucket.Any(kv => kv.Key.StartsWith("Minimum", StringComparison.Ordinal) && !Equals(kv.Value, baseline[kv.Key])));
+                    => bucket.Any(kv => IsMinMaxPair(axisName, kv.Key) && !Equals(kv.Value, baseline[kv.Key]));
 
                 int chosen = -1;
                 for (int probe = 0; probe < buckets.Count; probe++)
@@ -331,13 +418,15 @@ public static class ComponentStateMachineBuilder
             }
         }
 
-        // Step 2b: Fill any remaining budget with 2-wise pairwise interactions across distinct axes
+        // Fill remaining slots with 2-wise pairwise interactions across distinct non-conflicting axes
         for (int i = 0; i < axes.Count && states.Count < maxStates; i++)
         {
             for (int j = i + 1; j < axes.Count && states.Count < maxStates; j++)
             {
                 var a1 = axes[i];
                 var a2 = axes[j];
+                if (IsMinMaxPair(a1.Name, a2.Name))
+                    continue;
                 var pair = new Dictionary<string, object>(baseline, StringComparer.Ordinal)
                 {
                     [a1.Name] = a1.Values[^1],
@@ -349,7 +438,58 @@ public static class ComponentStateMachineBuilder
             }
         }
 
+        if (tryEveryInputInEveryState)
+            AddAllSingleInputEdges(axes, states, transitions);
+
         return (states, transitions);
+    }
+
+    private static void AddAllSingleInputEdges(
+        IReadOnlyList<StateAxis> axes,
+        IReadOnlyList<ComponentState> states,
+        List<StateTransition> transitions)
+    {
+        var keyToId = new Dictionary<string, int>(states.Count, StringComparer.Ordinal);
+        foreach (var s in states)
+            keyToId[BuildStateKey(axes, s.Assignments)] = s.Id;
+
+        var existingEdges = new HashSet<(int, int)>();
+        foreach (var t in transitions)
+            existingEdges.Add((t.FromStateId, t.ToStateId));
+
+        var scratch = new Dictionary<string, object>(axes.Count, StringComparer.Ordinal);
+        foreach (var from in states)
+        {
+            scratch.Clear();
+            foreach (var kv in from.Assignments)
+                scratch[kv.Key] = kv.Value;
+
+            foreach (var axis in axes)
+            {
+                var oldVal = from.Assignments[axis.Name];
+                foreach (var newVal in axis.Values)
+                {
+                    if (Equals(oldVal, newVal))
+                        continue;
+
+                    scratch[axis.Name] = newVal;
+                    if (keyToId.TryGetValue(BuildStateKey(axes, scratch), out int targetId)
+                        && existingEdges.Add((from.Id, targetId)))
+                    {
+                        transitions.Add(new StateTransition(from.Id, $"{axis.Name}:{oldVal}->{newVal}", targetId));
+                    }
+                }
+                scratch[axis.Name] = oldVal;
+            }
+        }
+    }
+
+    private static string BuildStateKey(IReadOnlyList<StateAxis> axes, IReadOnlyDictionary<string, object> assignments)
+    {
+        var parts = new string[axes.Count];
+        for (int i = 0; i < axes.Count; i++)
+            parts[i] = $"{axes[i].Name}={assignments[axes[i].Name]}";
+        return string.Join("|", parts);
     }
 
     private static string? ExtractVsmState(IReadOnlyList<StateAxis> axes, IReadOnlyDictionary<string, object> assignments)
@@ -384,8 +524,9 @@ public static class ComponentStateMachineBuilder
 }
 
 /// <summary>
-/// Executes reflection-discovered reverse-engineered component state machines against a headless renderer
-/// and measures exact wall-clock "Time to Test" for an entire WPF or .NET MAUI library.
+/// Executes reflection-discovered reverse-engineered component state machines against a headless renderer,
+/// walking live stateful transitions and verifying PropertyConformance, RoundTripVisualInvariance,
+/// Commutativity, and optional SpecOracle checks at every step.
 /// </summary>
 public static class LibraryModelTestRunner
 {
@@ -429,7 +570,8 @@ public static class LibraryModelTestRunner
         int maxStatesPerComponent = 8,
         Func<Type, bool>? excludePredicate = null,
         Action<object, string>? applyVisualState = null,
-        Action<object>? prepareInstance = null)
+        Action<object>? prepareInstance = null,
+        ModelTestOptions? testOptions = null)
     {
         var types = DiscoverComponentTypes(assembly, baseControlType, excludePredicate);
         return RunForTypes(
@@ -441,7 +583,8 @@ public static class LibraryModelTestRunner
             renderState,
             maxStatesPerComponent,
             applyVisualState,
-            prepareInstance);
+            prepareInstance,
+            testOptions);
     }
 
     public static LibraryTimeToTestReport RunForTypes(
@@ -453,21 +596,29 @@ public static class LibraryModelTestRunner
         Func<object, ComponentState, string, RenderArtifact> renderState,
         int maxStatesPerComponent = 8,
         Action<object, string>? applyVisualState = null,
-        Action<object>? prepareInstance = null)
+        Action<object>? prepareInstance = null,
+        ModelTestOptions? testOptions = null)
     {
+        var opts = testOptions ?? new ModelTestOptions(MaxStatesPerComponent: maxStatesPerComponent);
         var totalSw = Stopwatch.StartNew();
         var discovered = candidateTypes.Where(t => baseControlType.IsAssignableFrom(t)).ToList();
 
         var results = new List<ComponentModelResult>(discovered.Count);
         var globalDigests = new HashSet<string>(StringComparer.Ordinal);
+        var allViolations = new List<ModelOracleViolation>();
 
         int constructible = 0;
         int renderedComponents = 0;
+        int exhaustiveComponents = 0;
+        int boundedComponents = 0;
         int totalAxes = 0;
         long totalRawSpace = 0;
         int totalStatesRendered = 0;
         int totalTransitions = 0;
+        int totalLiveTransitions = 0;
         int failedRenders = 0;
+        int totalOraclePassed = 0;
+        int totalOracleChecks = 0;
 
         var prevSyncCtx = SynchronizationContext.Current;
         var capturingSyncCtx = new CapturingSynchronizationContext();
@@ -499,90 +650,215 @@ public static class LibraryModelTestRunner
                     continue;
 
                 constructible++;
-                var machine = ComponentStateMachineBuilder.Build(type, maxStatesPerComponent, probe);
+                var machine = ComponentStateMachineBuilder.Build(
+                    type,
+                    opts.MaxStatesPerComponent,
+                    probe,
+                    opts.TryEveryInputInEveryState);
+
+                if (machine.IsExhaustive) exhaustiveComponents++;
+                else boundedComponents++;
+
                 totalAxes += machine.Axes.Count;
                 totalRawSpace = totalRawSpace > long.MaxValue - machine.RawStateSpaceSize
                     ? long.MaxValue
                     : totalRawSpace + machine.RawStateSpaceSize;
 
                 var axisByName = machine.Axes.ToDictionary(a => a.Name, StringComparer.Ordinal);
-                var defaultAssignments = machine.States.Count > 0 ? machine.States[0].Assignments : null;
                 var compDigests = new HashSet<string>(StringComparer.Ordinal);
-                int compRendered = 0;
+                var compViolations = new List<ModelOracleViolation>();
+                var renderedStateIds = new HashSet<int>();
                 int compFailed = 0;
+                int compTransitions = 0;
+                int compLiveTransitions = 0;
+                int propPassed = 0, propTotal = 0;
+                int rtPassed = 0, rtTotal = 0;
+                int commPassed = 0, commTotal = 0;
 
-                foreach (var state in machine.States)
                 {
-                    object instance;
-                    if (state.Id == 0)
+                    var liveInstance = probe;
+                    prepareInstance?.Invoke(liveInstance);
+
+                    // Step 1: Render baseline State 0 on liveInstance
+                    string? baselineSha = null;
+                    int currentStateId = 0;
+                    var state0 = machine.States[0];
+                    if (TryRender(liveInstance, state0, $"{type.Name}_s0", renderState, out var art0))
                     {
-                        instance = probe;
+                        string sha0 = art0.PixelSha256!;
+                        baselineSha = sha0;
+                        renderedStateIds.Add(0);
+                        compDigests.Add(sha0);
+                        globalDigests.Add(sha0);
+                        RunSpecOracle(opts.SpecOracle, liveInstance, state0, art0, type.Name, "Init(s0)", compViolations, ref propPassed, ref propTotal);
                     }
                     else
                     {
-                        try { instance = Activator.CreateInstance(type)!; }
-                        catch { compFailed++; failedRenders++; continue; }
+                        compFailed++;
+                        failedRenders++;
                     }
 
-                    prepareInstance?.Invoke(instance);
-
-                    foreach (var (propName, val) in state.Assignments)
+                    // Step 2: Walk every planned transition on the SAME live instance
+                    int stepIdx = 0;
+                    foreach (var tr in machine.Transitions)
                     {
-                        if (!axisByName.TryGetValue(propName, out var axis))
-                            continue;
+                        stepIdx++;
+                        var fromState = machine.States[tr.FromStateId];
+                        var toState = machine.States[tr.ToStateId];
 
-                        if (axis.Kind == StateAxisKind.VisualState)
+                        // Move liveInstance to tr.FromStateId first if needed
+                        if (currentStateId != tr.FromStateId)
                         {
-                            try { applyVisualState?.Invoke(instance, val.ToString() ?? string.Empty); }
-                            catch { }
+                            ApplyStateDelta(liveInstance, axisByName, machine.States[currentStateId].Assignments, fromState.Assignments, applyVisualState);
+                            currentStateId = tr.FromStateId;
                         }
-                        else if (axis.Property is not null)
-                        {
-                            if (defaultAssignments is not null && defaultAssignments.TryGetValue(propName, out var defVal) && Equals(defVal, val))
-                                continue;
-                            try { axis.Property.SetValue(instance, val); }
-                            catch { /* Ignore domain-invalid setters guarded by control validation */ }
-                        }
-                    }
 
-                    try
-                    {
-                        var artifact = renderState(instance, state, $"{type.Name}_s{state.Id}");
-                        if (!string.IsNullOrEmpty(artifact.PixelSha256) && artifact.NodeCount > 0)
+                        var appliedProps = ApplyStateDelta(liveInstance, axisByName, fromState.Assignments, toState.Assignments, applyVisualState);
+                        currentStateId = tr.ToStateId;
+                        compLiveTransitions++;
+                        totalLiveTransitions++;
+
+                        if (TryRender(liveInstance, toState, $"{type.Name}_t{stepIdx}_s{toState.Id}", renderState, out var art))
                         {
-                            compRendered++;
-                            totalStatesRendered++;
-                            compDigests.Add(artifact.PixelSha256);
-                            globalDigests.Add(artifact.PixelSha256);
+                            string sha = art.PixelSha256!;
+                            renderedStateIds.Add(toState.Id);
+                            compTransitions++;
+                            totalTransitions++;
+                            compDigests.Add(sha);
+                            globalDigests.Add(sha);
+
+                            if (opts.CheckPropertyConformance)
+                            {
+                                VerifyPropertyConformance(liveInstance, type.Name, toState, tr.Trigger, appliedProps, compViolations, ref propPassed, ref propTotal);
+                            }
+
+                            RunSpecOracle(opts.SpecOracle, liveInstance, toState, art, type.Name, tr.Trigger, compViolations, ref propPassed, ref propTotal);
                         }
                         else
                         {
                             compFailed++;
                             failedRenders++;
+                            // Recover a clean live instance only after a hard render exception
+                            try
+                            {
+                                liveInstance = Activator.CreateInstance(type)!;
+                                prepareInstance?.Invoke(liveInstance);
+                                currentStateId = 0;
+                            }
+                            catch { break; }
                         }
                     }
-                    catch
+
+                    // Step 3: Round-trip visual invariance oracle (s0 -> sK -> s0 on the SAME live instance)
+                    if (opts.CheckRoundTripVisualInvariance && baselineSha is not null && machine.States.Count > 1 && opts.MaxRoundTripChecksPerComponent > 0)
                     {
-                        compFailed++;
-                        failedRenders++;
+                        int checksRun = 0;
+                        for (int sIdx = 1; sIdx < machine.States.Count && checksRun < opts.MaxRoundTripChecksPerComponent; sIdx++)
+                        {
+                            var target = machine.States[sIdx];
+                            if (currentStateId != target.Id)
+                            {
+                                ApplyStateDelta(liveInstance, axisByName, machine.States[currentStateId].Assignments, target.Assignments, applyVisualState);
+                                currentStateId = target.Id;
+                                _ = TryRender(liveInstance, target, $"{type.Name}_rt_to_s{target.Id}", renderState, out _);
+                            }
+
+                            // Transition back to baseline s0 on the SAME live instance
+                            ApplyStateDelta(liveInstance, axisByName, target.Assignments, state0.Assignments, applyVisualState);
+                            currentStateId = 0;
+                            compLiveTransitions++;
+                            totalLiveTransitions++;
+
+                            if (TryRender(liveInstance, state0, $"{type.Name}_rt_back_s{target.Id}", renderState, out var backArt))
+                            {
+                                checksRun++;
+                                rtTotal++;
+                                if (string.Equals(backArt.PixelSha256, baselineSha, StringComparison.Ordinal))
+                                {
+                                    rtPassed++;
+                                }
+                                else
+                                {
+                                    compViolations.Add(new ModelOracleViolation(
+                                        ModelOracleKind.RoundTripVisualInvariance,
+                                        type.Name,
+                                        target.Id,
+                                        $"RoundTrip(s0->{target.Label}->s0)",
+                                        $"Pixel SHA-256 drifted after returning to baseline on live instance: expected {baselineSha}, got {backArt.PixelSha256}"));
+                                }
+                            }
+                        }
                     }
                 }
 
-                int compTransitions = Math.Max(0, compRendered - 1);
-                totalTransitions += compTransitions;
-                if (compRendered > 0)
+                // Step 4: Commutativity oracle (Set A then Set B vs Set B then Set A)
+                if (opts.CheckCommutativity && opts.MaxCommutativityPairsPerComponent > 0)
+                {
+                    var propAxes = machine.Axes.Where(a => a.Property is not null && a.Values.Count >= 2).ToList();
+                    int pairsRun = 0;
+                    for (int i = 0; i < propAxes.Count && pairsRun < opts.MaxCommutativityPairsPerComponent; i++)
+                    {
+                        for (int j = i + 1; j < propAxes.Count && pairsRun < opts.MaxCommutativityPairsPerComponent; j++)
+                        {
+                            var axA = propAxes[i];
+                            var axB = propAxes[j];
+                            if (ComponentStateMachineBuilder.IsMinMaxPair(axA.Name, axB.Name))
+                                continue;
+
+                            if (!TryRunCommutativityPair(
+                                    type, axA, axB, machine.States[0],
+                                    renderState, prepareInstance,
+                                    out bool commMatch, out string? mismatchDetail))
+                                continue;
+
+                            pairsRun++;
+                            commTotal++;
+                            if (commMatch)
+                            {
+                                commPassed++;
+                            }
+                            else
+                            {
+                                compViolations.Add(new ModelOracleViolation(
+                                    ModelOracleKind.Commutativity,
+                                    type.Name,
+                                    -1,
+                                    $"({axA.Name} then {axB.Name}) vs ({axB.Name} then {axA.Name})",
+                                    mismatchDetail ?? "Order-dependent state or visual divergence"));
+                            }
+                        }
+                    }
+                }
+
+                int compStatesRendered = renderedStateIds.Count;
+                totalStatesRendered += compStatesRendered;
+                if (compStatesRendered > 0)
                     renderedComponents++;
+
+                totalOraclePassed += propPassed + rtPassed + commPassed;
+                totalOracleChecks += propTotal + rtTotal + commTotal;
+                allViolations.AddRange(compViolations);
 
                 compSw.Stop();
                 results.Add(new ComponentModelResult(
                     ComponentName: type.Name,
                     AxisCount: machine.Axes.Count,
                     RawStateSpaceSize: machine.RawStateSpaceSize,
-                    StatesRendered: compRendered,
+                    StatesRendered: compStatesRendered,
                     TransitionsExecuted: compTransitions,
                     DistinctDigests: compDigests.Count,
                     FailedStates: compFailed,
-                    ElapsedMs: Math.Round(compSw.Elapsed.TotalMilliseconds, 2)));
+                    ElapsedMs: Math.Round(compSw.Elapsed.TotalMilliseconds, 2),
+                    SkipOrErrorReason: null,
+                    IsExhaustive: machine.IsExhaustive,
+                    LiveInstanceTransitions: compLiveTransitions,
+                    PropertyChecksPassed: propPassed,
+                    PropertyChecksTotal: propTotal,
+                    RoundTripChecksPassed: rtPassed,
+                    RoundTripChecksTotal: rtTotal,
+                    CommutativityChecksPassed: commPassed,
+                    CommutativityChecksTotal: commTotal,
+                    Violations: compViolations));
             }
         }
         finally
@@ -609,7 +885,217 @@ public static class LibraryModelTestRunner
             FailedRenders: failedRenders,
             TotalElapsedMs: elapsedMs,
             AvgMsPerState: avgMs,
-            Components: results);
+            Components: results,
+            ExhaustiveComponents: exhaustiveComponents,
+            BoundedComponents: boundedComponents,
+            LiveInstanceTransitions: totalLiveTransitions,
+            OracleChecksPassed: totalOraclePassed,
+            OracleChecksTotal: totalOracleChecks,
+            OracleViolationCount: allViolations.Count,
+            Violations: allViolations);
+    }
+
+    private static List<(StateAxis Axis, object Expected)> ApplyStateDelta(
+        object instance,
+        IReadOnlyDictionary<string, StateAxis> axisByName,
+        IReadOnlyDictionary<string, object> from,
+        IReadOnlyDictionary<string, object> to,
+        Action<object, string>? applyVisualState)
+    {
+        var applied = new List<(StateAxis, object)>();
+        foreach (var (propName, val) in to)
+        {
+            if (from.TryGetValue(propName, out var prevVal) && Equals(prevVal, val))
+                continue;
+            if (!axisByName.TryGetValue(propName, out var axis))
+                continue;
+
+            if (axis.Kind == StateAxisKind.VisualState)
+            {
+                try { applyVisualState?.Invoke(instance, val.ToString() ?? string.Empty); }
+                catch { }
+            }
+            else if (axis.Property is not null)
+            {
+                try
+                {
+                    axis.Property.SetValue(instance, val);
+                    applied.Add((axis, val));
+                }
+                catch { /* Ignore domain-invalid setters guarded by control validation */ }
+            }
+        }
+        return applied;
+    }
+
+    private static bool TryRender(
+        object instance,
+        ComponentState state,
+        string sceneId,
+        Func<object, ComponentState, string, RenderArtifact> renderState,
+        out RenderArtifact artifact)
+    {
+        try
+        {
+            artifact = renderState(instance, state, sceneId);
+            return !string.IsNullOrEmpty(artifact.PixelSha256) && artifact.NodeCount > 0;
+        }
+        catch
+        {
+            artifact = default!;
+            return false;
+        }
+    }
+
+    private static void VerifyPropertyConformance(
+        object liveInstance,
+        string componentName,
+        ComponentState state,
+        string trigger,
+        IReadOnlyList<(StateAxis Axis, object Expected)> appliedProps,
+        List<ModelOracleViolation> violations,
+        ref int passed,
+        ref int total)
+    {
+        foreach (var (axis, expected) in appliedProps)
+        {
+            if (axis.Property is null) continue;
+            total++;
+            object? actual;
+            try { actual = axis.Property.GetValue(liveInstance); }
+            catch (Exception ex)
+            {
+                violations.Add(new ModelOracleViolation(
+                    ModelOracleKind.PropertyConformance,
+                    componentName,
+                    state.Id,
+                    trigger,
+                    $"Reading '{axis.Name}' threw {ex.GetType().Name}"));
+                continue;
+            }
+
+            if (Equals(actual, expected))
+            {
+                passed++;
+            }
+            else
+            {
+                violations.Add(new ModelOracleViolation(
+                    ModelOracleKind.PropertyConformance,
+                    componentName,
+                    state.Id,
+                    trigger,
+                    $"Property '{axis.Name}' expected '{expected}' after setter succeeded, but read back '{actual}'"));
+            }
+        }
+    }
+
+    private static void RunSpecOracle(
+        Func<object, ComponentState, RenderArtifact, IReadOnlyList<string>>? specOracle,
+        object instance,
+        ComponentState state,
+        RenderArtifact artifact,
+        string componentName,
+        string trigger,
+        List<ModelOracleViolation> violations,
+        ref int passed,
+        ref int total)
+    {
+        if (specOracle is null) return;
+        total++;
+        var errors = specOracle(instance, state, artifact);
+        if (errors is null || errors.Count == 0)
+        {
+            passed++;
+            return;
+        }
+        foreach (var err in errors)
+        {
+            violations.Add(new ModelOracleViolation(
+                ModelOracleKind.SpecOracle,
+                componentName,
+                state.Id,
+                trigger,
+                err));
+        }
+    }
+
+    private static bool TryRunCommutativityPair(
+        Type type,
+        StateAxis axA,
+        StateAxis axB,
+        ComponentState baseline,
+        Func<object, ComponentState, string, RenderArtifact> renderState,
+        Action<object>? prepareInstance,
+        out bool match,
+        out string? detail)
+    {
+        match = true;
+        detail = null;
+        object? instAB = null;
+        object? instBA = null;
+        try
+        {
+            instAB = Activator.CreateInstance(type);
+            instBA = Activator.CreateInstance(type);
+        }
+        catch { return false; }
+
+        if (instAB is null || instBA is null) return false;
+        prepareInstance?.Invoke(instAB);
+        prepareInstance?.Invoke(instBA);
+
+        var valA = axA.Values[1];
+        var valB = axB.Values[1];
+        try
+        {
+            axA.Property!.SetValue(instAB, valA);
+            axB.Property!.SetValue(instAB, valB);
+
+            axB.Property!.SetValue(instBA, valB);
+            axA.Property!.SetValue(instBA, valA);
+        }
+        catch
+        {
+            return false;
+        }
+
+        var merged = new Dictionary<string, object>(baseline.Assignments, StringComparer.Ordinal)
+        {
+            [axA.Name] = valA,
+            [axB.Name] = valB
+        };
+        var statePair = new ComponentState(-1, $"{axA.Name}+{axB.Name}", merged);
+
+        if (!TryRender(instAB, statePair, $"{type.Name}_comm_ab", renderState, out var artAB)
+            || !TryRender(instBA, statePair, $"{type.Name}_comm_ba", renderState, out var artBA))
+            return false;
+
+        object? readA1 = null, readB1 = null, readA2 = null, readB2 = null;
+        try
+        {
+            readA1 = axA.Property!.GetValue(instAB);
+            readB1 = axB.Property!.GetValue(instAB);
+            readA2 = axA.Property!.GetValue(instBA);
+            readB2 = axB.Property!.GetValue(instBA);
+        }
+        catch { }
+
+        if (!Equals(readA1, readA2) || !Equals(readB1, readB2))
+        {
+            match = false;
+            detail = $"Property state diverged: AB=({axA.Name}:{readA1},{axB.Name}:{readB1}) vs BA=({axA.Name}:{readA2},{axB.Name}:{readB2})";
+            return true;
+        }
+
+        if (!string.Equals(artAB.PixelSha256, artBA.PixelSha256, StringComparison.Ordinal))
+        {
+            match = false;
+            detail = $"Pixel SHA-256 diverged: AB={artAB.PixelSha256} vs BA={artBA.PixelSha256}";
+            return true;
+        }
+
+        return true;
     }
 
     private sealed class CapturingSynchronizationContext : SynchronizationContext
