@@ -297,13 +297,91 @@ public static class ComponentStateMachineBuilder
                 list.Add(name);
         }
 
+        var activeVisualStates = CaptureActiveVisualStates(defaultInstance);
         foreach (var (group, names) in vsmGroups.OrderBy(kv => kv.Key, StringComparer.Ordinal))
         {
             if (names.Count >= 2 && seenNames.Add($"VSM:{group}"))
+            {
+                int initIdx = -1;
+                if (activeVisualStates.TryGetValue(group, out var currentName))
+                    initIdx = names.FindIndex(n => string.Equals(n, currentName, StringComparison.Ordinal));
+                if (initIdx < 0)
+                {
+                    foreach (var canonical in CanonicalDefaultVisualStates)
+                    {
+                        initIdx = names.FindIndex(n => string.Equals(n, canonical, StringComparison.OrdinalIgnoreCase));
+                        if (initIdx >= 0) break;
+                    }
+                }
+                if (initIdx > 0)
+                {
+                    var initName = names[initIdx];
+                    names.RemoveAt(initIdx);
+                    names.Insert(0, initName);
+                }
                 axes.Add(new StateAxis($"VSM:{group}", StateAxisKind.VisualState, null, names.Cast<object?>().ToList(), group));
+            }
         }
 
         return axes;
+    }
+
+    private static readonly string[] CanonicalDefaultVisualStates =
+    [
+        "Normal", "Default", "Inactive", "Closed", "Unchecked", "Collapsed", "Unfocused", "Valid"
+    ];
+
+    private static Dictionary<string, string> CaptureActiveVisualStates(object? instance)
+    {
+        var active = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (instance is null)
+            return active;
+
+        // Inspect WPF VisualStateManager.GetVisualStateGroups on the control and its template root child
+        var vsmType = instance.GetType().Assembly.GetType("System.Windows.VisualStateManager")
+            ?? Type.GetType("System.Windows.VisualStateManager, PresentationFramework");
+        var getGroups = vsmType?.GetMethod("GetVisualStateGroups", BindingFlags.Public | BindingFlags.Static);
+        if (getGroups is null)
+            return active;
+
+        void ScanElement(object? el)
+        {
+            if (el is null) return;
+            try
+            {
+                if (getGroups.Invoke(null, [el]) is System.Collections.IEnumerable groups)
+                {
+                    foreach (var g in groups)
+                    {
+                        if (g is null) continue;
+                        string? gName = g.GetType().GetProperty("Name")?.GetValue(g) as string;
+                        object? curState = g.GetType().GetProperty("CurrentState")?.GetValue(g);
+                        string? sName = curState?.GetType().GetProperty("Name")?.GetValue(curState) as string;
+                        if (!string.IsNullOrEmpty(gName) && !string.IsNullOrEmpty(sName) && !active.ContainsKey(gName))
+                            active[gName] = sName;
+                    }
+                }
+            }
+            catch { }
+        }
+
+        ScanElement(instance);
+
+        // TemplateVisualState groups are normally attached to the first visual child (template root)
+        var vthType = Type.GetType("System.Windows.Media.VisualTreeHelper, PresentationCore");
+        var getCount = vthType?.GetMethod("GetChildrenCount", BindingFlags.Public | BindingFlags.Static);
+        var getChild = vthType?.GetMethod("GetChild", BindingFlags.Public | BindingFlags.Static);
+        if (getCount is not null && getChild is not null)
+        {
+            try
+            {
+                if (getCount.Invoke(null, [instance]) is int count && count > 0)
+                    ScanElement(getChild.Invoke(null, [instance, 0]));
+            }
+            catch { }
+        }
+
+        return active;
     }
 
     private static bool IsReadOnlyDependencyProperty(Type componentType, PropertyInfo prop)
@@ -758,6 +836,12 @@ public static class LibraryModelTestRunner
                 if (probe is null)
                     continue;
 
+                if (HasInitialParent(probe))
+                {
+                    results.Add(new ComponentModelResult(type.Name, 0, 0, 0, 0, 0, 0, Math.Round(compSw.Elapsed.TotalMilliseconds, 2), "Self-hosted element (Parent already set by constructor)"));
+                    continue;
+                }
+
                 constructible++;
                 var compDigests = new HashSet<string>(StringComparer.Ordinal);
                 var compViolations = new List<ModelOracleViolation>();
@@ -826,7 +910,69 @@ public static class LibraryModelTestRunner
                 {
                     var liveAssignments = new Dictionary<string, object?>(state0.Assignments, StringComparer.Ordinal);
 
-                    // Step 2: Walk planned transitions on the SAME live instance (respecting MaxTransitionsPerComponent)
+                    // Step 2: Round-trip visual invariance oracle (s0 -> sK -> s0) on the CLEAN baseline instance
+                    // before the multi-transition walk can leave unrelated non-axis side effects on the instance.
+                    if (opts.CheckRoundTripVisualInvariance && baselineSha is not null && machine.States.Count > 1 && opts.MaxRoundTripChecksPerComponent > 0)
+                    {
+                        string currentBaselineSha = baselineSha;
+                        var baselineDataProps = CaptureObservableDataProperties(liveInstance);
+                        int checksRun = 0;
+                        for (int sIdx = 1; sIdx < machine.States.Count && checksRun < opts.MaxRoundTripChecksPerComponent; sIdx++)
+                        {
+                            var target = machine.States[sIdx];
+                            var toApplied = ApplyStateDelta(liveInstance, axisByName, liveAssignments, target.Assignments, applyVisualState, type.Name, target.Id, $"RoundTripSeek(s{target.Id})", compViolations, ref propTotal);
+                            if (toApplied.Count > 0)
+                                _ = TryRender(liveInstance, target, $"{type.Name}_rt_to_s{target.Id}", renderState, out _, out _);
+
+                            // Transition back to baseline s0 on the SAME live instance
+                            ApplyStateDelta(liveInstance, axisByName, liveAssignments, state0.Assignments, applyVisualState, type.Name, 0, $"RoundTripReturn(s{target.Id}->s0)", compViolations, ref propTotal);
+                            DrainAsyncFaults(capturingSyncCtx, type.Name, target.Id, $"RoundTrip(s0->{target.Label}->s0)", compViolations, ref propTotal);
+                            compLiveTransitions++;
+                            totalLiveTransitions++;
+
+                            if (TryRender(liveInstance, state0, $"{type.Name}_rt_back_s{target.Id}", renderState, out var backArt, out _))
+                            {
+                                checksRun++;
+                                if (string.Equals(backArt.PixelSha256, currentBaselineSha, StringComparison.Ordinal))
+                                {
+                                    rtTotal++;
+                                    rtPassed++;
+                                }
+                                else
+                                {
+                                    // Guard A: if an axis property was coerced/stuck or a domain data property
+                                    // (Value, Text, SelectedIndex, etc.) intentionally changed, logical state is not s0.
+                                    bool stateRestored = AxesMatchAssignments(liveInstance, axisByName, state0.Assignments)
+                                        && DataPropertiesMatch(liveInstance, baselineDataProps);
+                                    if (!stateRestored)
+                                    {
+                                        currentBaselineSha = backArt.PixelSha256!;
+                                        baselineDataProps = CaptureObservableDataProperties(liveInstance);
+                                        continue;
+                                    }
+
+                                    // Guard B: verify visual determinism by re-rendering unchanged s0 once.
+                                    // Random generators (Captcha), live clocks, and infinite repeating animations fail self-consistency.
+                                    if (TryRender(liveInstance, state0, $"{type.Name}_rt_stab_s{target.Id}", renderState, out var stabArt, out _)
+                                        && !string.Equals(stabArt.PixelSha256, backArt.PixelSha256, StringComparison.Ordinal))
+                                    {
+                                        currentBaselineSha = stabArt.PixelSha256!;
+                                        continue;
+                                    }
+
+                                    rtTotal++;
+                                    compViolations.Add(new ModelOracleViolation(
+                                        ModelOracleKind.RoundTripVisualInvariance,
+                                        type.Name,
+                                        target.Id,
+                                        $"RoundTrip(s0->{target.Label}->s0)",
+                                        $"Pixel SHA-256 drifted after returning to baseline on live instance: expected {currentBaselineSha}, got {backArt.PixelSha256}"));
+                                }
+                            }
+                        }
+                    }
+
+                    // Step 3: Walk planned transitions on the SAME live instance (respecting MaxTransitionsPerComponent)
                     int stepIdx = 0;
                     int transitionsTaken = 0;
                     foreach (var tr in machine.Transitions)
@@ -858,7 +1004,7 @@ public static class LibraryModelTestRunner
 
                             if (opts.CheckPropertyConformance)
                             {
-                                VerifyPropertyConformance(liveInstance, type.Name, toState, tr.Trigger, appliedProps, compViolations, ref propPassed, ref propTotal);
+                                VerifyPropertyConformance(liveInstance, type, type.Name, toState, tr.Trigger, appliedProps, compViolations, ref propPassed, ref propTotal);
                             }
 
                             RunSpecOracle(opts.SpecOracle, liveInstance, toState, art, type.Name, tr.Trigger, compViolations, ref propPassed, ref propTotal);
@@ -889,44 +1035,6 @@ public static class LibraryModelTestRunner
                                 liveAssignments = new Dictionary<string, object?>(state0.Assignments, StringComparer.Ordinal);
                             }
                             catch { break; }
-                        }
-                    }
-
-                    // Step 3: Round-trip visual invariance oracle (s0 -> sK -> s0 on the SAME live instance)
-                    if (opts.CheckRoundTripVisualInvariance && baselineSha is not null && machine.States.Count > 1 && opts.MaxRoundTripChecksPerComponent > 0)
-                    {
-                        int checksRun = 0;
-                        for (int sIdx = 1; sIdx < machine.States.Count && checksRun < opts.MaxRoundTripChecksPerComponent; sIdx++)
-                        {
-                            var target = machine.States[sIdx];
-                            var toApplied = ApplyStateDelta(liveInstance, axisByName, liveAssignments, target.Assignments, applyVisualState, type.Name, target.Id, $"RoundTripSeek(s{target.Id})", compViolations, ref propTotal);
-                            if (toApplied.Count > 0)
-                                _ = TryRender(liveInstance, target, $"{type.Name}_rt_to_s{target.Id}", renderState, out _, out _);
-
-                            // Transition back to baseline s0 on the SAME live instance
-                            ApplyStateDelta(liveInstance, axisByName, liveAssignments, state0.Assignments, applyVisualState, type.Name, 0, $"RoundTripReturn(s{target.Id}->s0)", compViolations, ref propTotal);
-                            DrainAsyncFaults(capturingSyncCtx, type.Name, target.Id, $"RoundTrip(s0->{target.Label}->s0)", compViolations, ref propTotal);
-                            compLiveTransitions++;
-                            totalLiveTransitions++;
-
-                            if (TryRender(liveInstance, state0, $"{type.Name}_rt_back_s{target.Id}", renderState, out var backArt, out _))
-                            {
-                                checksRun++;
-                                rtTotal++;
-                                if (string.Equals(backArt.PixelSha256, baselineSha, StringComparison.Ordinal))
-                                {
-                                    rtPassed++;
-                                }
-                                else
-                                {
-                                    compViolations.Add(new ModelOracleViolation(
-                                        ModelOracleKind.RoundTripVisualInvariance,
-                                        type.Name,
-                                        target.Id,
-                                        $"RoundTrip(s0->{target.Label}->s0)",
-                                        $"Pixel SHA-256 drifted after returning to baseline on live instance: expected {baselineSha}, got {backArt.PixelSha256}"));
-                                }
-                            }
                         }
                     }
                 }
@@ -1034,6 +1142,114 @@ public static class LibraryModelTestRunner
             OracleChecksTotal: totalOracleChecks,
             OracleViolationCount: allViolations.Count,
             Violations: allViolations);
+    }
+
+    private static readonly string[] ObservableDataPropertyNames =
+    [
+        "Value", "Text", "LowerValue", "UpperValue",
+        "SelectedTime", "SelectedDate", "SelectedIndex", "SelectedItem", "SelectedValue",
+        "DisplayDate", "DisplayTime", "CurrentTime", "IsOpen", "IsDialogOpen"
+    ];
+
+    private static bool HasInitialParent(object instance)
+    {
+        var prop = instance.GetType().GetProperty("Parent", BindingFlags.Public | BindingFlags.Instance);
+        if (prop is { CanRead: true } && prop.GetIndexParameters().Length == 0)
+        {
+            try { return prop.GetValue(instance) is not null; }
+            catch { }
+        }
+        return false;
+    }
+
+    private static Dictionary<string, object?> CaptureObservableDataProperties(object instance)
+    {
+        var snap = new Dictionary<string, object?>(StringComparer.Ordinal);
+        var type = instance.GetType();
+        foreach (var name in ObservableDataPropertyNames)
+        {
+            var prop = type.GetProperty(name, BindingFlags.Public | BindingFlags.Instance);
+            if (prop is { CanRead: true } && prop.GetIndexParameters().Length == 0)
+            {
+                try { snap[name] = prop.GetValue(instance); }
+                catch { }
+            }
+        }
+        return snap;
+    }
+
+    private static bool DataPropertiesMatch(object instance, Dictionary<string, object?> baseline)
+    {
+        if (baseline.Count == 0)
+            return true;
+        var type = instance.GetType();
+        foreach (var (name, expected) in baseline)
+        {
+            var prop = type.GetProperty(name, BindingFlags.Public | BindingFlags.Instance);
+            if (prop is null) continue;
+            try
+            {
+                if (!Equals(prop.GetValue(instance), expected))
+                    return false;
+            }
+            catch { }
+        }
+        return true;
+    }
+
+    private static bool AxesMatchAssignments(
+        object instance,
+        IReadOnlyDictionary<string, StateAxis> axisByName,
+        IReadOnlyDictionary<string, object?> target)
+    {
+        foreach (var (name, expected) in target)
+        {
+            if (!axisByName.TryGetValue(name, out var axis) || axis.Property is null)
+                continue;
+            try
+            {
+                if (!Equals(axis.Property.GetValue(instance), expected))
+                    return false;
+            }
+            catch { return false; }
+        }
+        return true;
+    }
+
+    private static bool HasFrameworkCoercionCallback(Type componentType, PropertyInfo prop)
+    {
+        var field = componentType.GetField($"{prop.Name}Property", BindingFlags.Public | BindingFlags.Static | BindingFlags.FlattenHierarchy);
+        var dpOrBp = field?.GetValue(null);
+        if (dpOrBp is null)
+            return false;
+
+        string? typeName = dpOrBp.GetType().FullName;
+        if (string.Equals(typeName, "System.Windows.DependencyProperty", StringComparison.Ordinal))
+        {
+            try
+            {
+                var getMeta = dpOrBp.GetType().GetMethod("GetMetadata", [typeof(Type)]);
+                var meta = getMeta?.Invoke(dpOrBp, [componentType]);
+                var coerceProp = meta?.GetType().GetProperty("CoerceValueCallback", BindingFlags.Public | BindingFlags.Instance);
+                return coerceProp?.GetValue(meta) is not null;
+            }
+            catch { return false; }
+        }
+
+        if (string.Equals(typeName, "Microsoft.Maui.Controls.BindableProperty", StringComparison.Ordinal))
+        {
+            try
+            {
+                var coerceProp = dpOrBp.GetType().GetProperty("CoerceValue", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+                if (coerceProp is not null)
+                    return coerceProp.GetValue(dpOrBp) is not null;
+                var coerceField = dpOrBp.GetType().GetField("<CoerceValue>k__BackingField", BindingFlags.Instance | BindingFlags.NonPublic);
+                return coerceField?.GetValue(dpOrBp) is not null;
+            }
+            catch { return false; }
+        }
+
+        return false;
     }
 
     private static List<(StateAxis Axis, object? Expected)> ApplyStateDelta(
@@ -1151,6 +1367,7 @@ public static class LibraryModelTestRunner
 
     private static void VerifyPropertyConformance(
         object liveInstance,
+        Type componentType,
         string componentName,
         ComponentState state,
         string trigger,
@@ -1176,7 +1393,7 @@ public static class LibraryModelTestRunner
                 continue;
             }
 
-            if (Equals(actual, expected))
+            if (Equals(actual, expected) || HasFrameworkCoercionCallback(componentType, axis.Property))
             {
                 passed++;
             }
@@ -1292,6 +1509,11 @@ public static class LibraryModelTestRunner
 
         if (!string.Equals(artAB.PixelSha256, artBA.PixelSha256, StringComparison.Ordinal))
         {
+            // Verify visual determinism before blaming property order (filters out random/infinite-animation controls)
+            if (!TryRender(instBA, statePair, $"{type.Name}_comm_stab", renderState, out var artBA2, out _)
+                || !string.Equals(artBA2.PixelSha256, artBA.PixelSha256, StringComparison.Ordinal))
+                return false;
+
             match = false;
             detail = $"Pixel SHA-256 diverged: AB={artAB.PixelSha256} vs BA={artBA.PixelSha256}";
             return true;

@@ -238,6 +238,7 @@ public sealed class HeadlessWpfEngine : IDisposable
                 else
                 {
                     _warmRootBorder.Child = null;
+                    PumpDispatcher();
                     CleanupOrphanedClocks();
                     _warmRootBorder.Child = content;
                 }
@@ -358,7 +359,19 @@ public sealed class HeadlessWpfEngine : IDisposable
         catch
         {
             if (!ephemeralWindow)
+            {
                 rootContainer.Child = null;
+                try
+                {
+                    _warmWindow?.Close();
+                    _warmWindow = null;
+                    _warmRootBorder = null;
+                    _pooledRtb = null;
+                    PumpDispatcher();
+                    CleanupOrphanedClocks();
+                }
+                catch { }
+            }
             throw;
         }
         finally

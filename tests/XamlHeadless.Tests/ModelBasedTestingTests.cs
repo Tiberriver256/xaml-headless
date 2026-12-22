@@ -875,6 +875,172 @@ public sealed class ModelBasedTestingTests : IDisposable
         Assert.Equal(1.0, opBack, precision: 2);
         Assert.Equal(sha0, shaBack);
     }
+
+    [Fact]
+    public void RoundTripAndCommutativityOracles_IgnoreNonAxisSideEffectsAndNonDeterministicControls_StillCatchTrueLeaks()
+    {
+        using var engine = new HeadlessMauiEngine();
+        var options = HeadlessRenderOptions.ForMaui(PlatformProfileKind.MauiAndroid, 240, 100, 1.0, TargetTheme.Light)
+            .InCiHashMode();
+        engine.ConfigureEnvironment(options);
+
+        var modelOpts = new ModelTestOptions(
+            MaxStatesPerComponent: 12,
+            TryEveryInputInEveryState: true,
+            CheckPropertyConformance: true,
+            CheckRoundTripVisualInvariance: true,
+            MaxRoundTripChecksPerComponent: 3,
+            CheckCommutativity: true,
+            MaxCommutativityPairsPerComponent: 2);
+
+        var report = LibraryModelTestRunner.RunForTypes(
+            libraryName: "OracleSoundnessTest",
+            assemblyName: typeof(AllowNullSideEffectEntry).Assembly.GetName().Name!,
+            framework: ".NET MAUI",
+            candidateTypes:
+            [
+                typeof(AllowNullSideEffectEntry),
+                typeof(NonDeterministicTickView),
+                typeof(DirtyStateLeakButton)
+            ],
+            baseControlType: typeof(Microsoft.Maui.Controls.View),
+            renderState: (inst, _, sid) => engine.RenderView("MBT", sid, (Microsoft.Maui.Controls.View)inst, options, _tempDir),
+            testOptions: modelOpts);
+
+        var sideEffectRes = Assert.Single(report.Components, c => c.ComponentName == nameof(AllowNullSideEffectEntry));
+        Assert.Empty(sideEffectRes.Violations ?? []);
+
+        var nonDetRes = Assert.Single(report.Components, c => c.ComponentName == nameof(NonDeterministicTickView));
+        Assert.Empty(nonDetRes.Violations ?? []);
+
+        // True visual state leak must STILL be caught!
+        var leakRes = Assert.Single(report.Components, c => c.ComponentName == nameof(DirtyStateLeakButton));
+        Assert.Contains(leakRes.Violations ?? [], v => v.Kind == ModelOracleKind.RoundTripVisualInvariance);
+    }
+
+    [Fact]
+    public void PropertyConformanceOracle_RespectsExplicitWpfCoerceValueCallback()
+    {
+        var options = HeadlessRenderOptions.ForWpf(260, 120, 1.0, TargetTheme.Light).InCiHashMode();
+
+        var report = StaThreadRunner.Run(() =>
+        {
+            using var engine = new HeadlessWpfEngine();
+            return LibraryModelTestRunner.RunForTypes(
+                libraryName: "WpfCoerceTest",
+                assemblyName: typeof(CoercedEnumWpfControl).Assembly.GetName().Name!,
+                framework: "WPF",
+                candidateTypes: [typeof(CoercedEnumWpfControl)],
+                baseControlType: typeof(FrameworkElement),
+                renderState: (inst, _, sid) => engine.RenderElement("MBT", sid, (FrameworkElement)inst, options, _tempDir),
+                testOptions: new ModelTestOptions(
+                    MaxStatesPerComponent: 8,
+                    TryEveryInputInEveryState: true,
+                    CheckPropertyConformance: true,
+                    CheckRoundTripVisualInvariance: true,
+                    CheckCommutativity: false));
+        });
+
+        Assert.Equal(0, report.OracleViolationCount);
+    }
+
+    [Fact]
+    public void LibraryModelTestRunner_SkipsSelfHostedControlWithInitialParent()
+    {
+        var options = HeadlessRenderOptions.ForWpf(260, 120, 1.0, TargetTheme.Light).InCiHashMode();
+
+        var report = StaThreadRunner.Run(() =>
+        {
+            using var engine = new HeadlessWpfEngine();
+            return LibraryModelTestRunner.RunForTypes(
+                libraryName: "SelfHostedTest",
+                assemblyName: typeof(SelfHostedPopupWpfControl).Assembly.GetName().Name!,
+                framework: "WPF",
+                candidateTypes: [typeof(SelfHostedPopupWpfControl)],
+                baseControlType: typeof(FrameworkElement),
+                renderState: (inst, _, sid) => engine.RenderElement("MBT", sid, (FrameworkElement)inst, options, _tempDir),
+                testOptions: new ModelTestOptions(MaxStatesPerComponent: 8));
+        });
+
+        Assert.Equal(0, report.OracleViolationCount);
+        var comp = Assert.Single(report.Components);
+        Assert.NotNull(comp.SkipOrErrorReason);
+    }
+
+    [Fact]
+    public void WpfEngine_SwappingElementsInWarmHost_FlushesPreviousControlBeforeMountingNext()
+    {
+        var options = HeadlessRenderOptions.ForWpf(260, 120, 1.0, TargetTheme.Light).InCiHashMode();
+
+        var (firstUnloadedBeforeSecondLoaded, secondLoaded) = StaThreadRunner.Run(() =>
+        {
+            using var engine = new HeadlessWpfEngine();
+            bool firstUnloaded = false;
+            bool firstWasUnloadedWhenSecondLoaded = false;
+            bool sawSecondLoaded = false;
+
+            var first = new System.Windows.Controls.Border { Width = 100, Height = 40, Background = System.Windows.Media.Brushes.Red };
+            first.Unloaded += (_, _) => firstUnloaded = true;
+
+            var second = new System.Windows.Controls.Border { Width = 100, Height = 40, Background = System.Windows.Media.Brushes.Blue };
+            second.Loaded += (_, _) =>
+            {
+                sawSecondLoaded = true;
+                firstWasUnloadedWhenSecondLoaded = firstUnloaded;
+            };
+
+            _ = engine.RenderElement("MBT", "SwapFirst", first, options, _tempDir);
+            _ = engine.RenderElement("MBT", "SwapSecond", second, options, _tempDir);
+            return (firstWasUnloadedWhenSecondLoaded, sawSecondLoaded);
+        });
+
+        Assert.True(secondLoaded);
+        Assert.True(firstUnloadedBeforeSecondLoaded);
+    }
+
+    [Fact]
+    public void VisualStateAxis_AnchorsToCanonicalDefaultStateBeforeNonDefaultStates()
+    {
+        var machine = ComponentStateMachineBuilder.Build(typeof(ActiveFirstVisualStateControl), maxStatesPerComponent: 8);
+        var vsmAxis = Assert.Single(machine.Axes, a => a.Kind == StateAxisKind.VisualState);
+        Assert.Equal("Inactive", vsmAxis.Values[0]);
+        Assert.Equal("Inactive", machine.States[0].Assignments[vsmAxis.Name]);
+    }
+
+    [Fact]
+    public void WpfEngine_ExceptionDuringMeasure_DoesNotCorruptNextWarmRender()
+    {
+        var options = HeadlessRenderOptions.ForWpf(360, 180, 1.0, TargetTheme.Light).InCiHashMode();
+
+        var (sha1, sha2) = StaThreadRunner.Run(() =>
+        {
+            using var engine = new HeadlessWpfEngine();
+            var baselineBorder = new System.Windows.Controls.Border
+            {
+                Width = 100,
+                Height = 40,
+                Background = System.Windows.Media.Brushes.SteelBlue
+            };
+            _ = engine.RenderElement("MBT", "PreFault", baselineBorder, options, _tempDir);
+
+            // Force an exception mid-Measure inside the warm host window
+            Assert.Throws<InvalidOperationException>(() =>
+                engine.RenderElement("MBT", "FaultMeasure", new ThrowingMeasureWpfControl(), options, _tempDir));
+
+            // The very next control must render identically on frame 1 and frame 2 (no half-transparent layout corruption)
+            var nextBorder = new System.Windows.Controls.Border
+            {
+                Width = 100,
+                Height = 40,
+                Background = System.Windows.Media.Brushes.ForestGreen
+            };
+            var r1 = engine.RenderElement("MBT", "PostFault1", nextBorder, options, _tempDir);
+            var r2 = engine.RenderElement("MBT", "PostFault2", nextBorder, options, _tempDir);
+            return (r1.PixelSha256, r2.PixelSha256);
+        });
+
+        Assert.Equal(sha1, sha2);
+    }
 }
 
 public sealed class ReadOnlyDpAndNullableEnumWpfControl : System.Windows.Controls.Border
@@ -1110,4 +1276,102 @@ public sealed class SelfClippingDrawableView : Microsoft.Maui.Controls.ContentVi
         canvas.FillColor = Microsoft.Maui.Graphics.Colors.MediumPurple;
         canvas.FillRectangle(dirtyRect);
     }
+}
+
+public sealed class AllowNullSideEffectEntry : Microsoft.Maui.Controls.Label
+{
+    private bool _allowNull = true;
+    public int? Value { get; set; }
+
+    public bool AllowNull
+    {
+        get => _allowNull;
+        set
+        {
+            _allowNull = value;
+            if (!value && Value is null)
+            {
+                Value = 0;
+                Text = "0";
+            }
+        }
+    }
+
+    public AllowNullSideEffectEntry()
+    {
+        WidthRequest = 160;
+        HeightRequest = 40;
+        Text = string.Empty;
+    }
+}
+
+public sealed class NonDeterministicTickView : Microsoft.Maui.Controls.ContentView, Microsoft.Maui.Graphics.IDrawable
+{
+    private int _drawCounter;
+    public bool ModeA { get; set; }
+    public bool ModeB { get; set; }
+
+    public NonDeterministicTickView()
+    {
+        WidthRequest = 160;
+        HeightRequest = 40;
+    }
+
+    public void Draw(Microsoft.Maui.Graphics.ICanvas canvas, Microsoft.Maui.Graphics.RectF dirtyRect)
+    {
+        _drawCounter++;
+        canvas.FillColor = Microsoft.Maui.Graphics.Color.FromRgb((byte)((_drawCounter * 37) % 255), (byte)80, (byte)160);
+        canvas.FillRectangle(dirtyRect);
+    }
+}
+
+public sealed class CoercedEnumWpfControl : System.Windows.Controls.Border
+{
+    public static readonly DependencyProperty ToneProperty = DependencyProperty.Register(
+        nameof(Tone),
+        typeof(DemoTone),
+        typeof(CoercedEnumWpfControl),
+        new FrameworkPropertyMetadata(DemoTone.Primary, propertyChangedCallback: null, coerceValueCallback: CoerceTone));
+
+    public DemoTone Tone
+    {
+        get => (DemoTone)GetValue(ToneProperty);
+        set => SetValue(ToneProperty, value);
+    }
+
+    public CoercedEnumWpfControl()
+    {
+        Width = 120;
+        Height = 40;
+        Background = System.Windows.Media.Brushes.SteelBlue;
+    }
+
+    private static object CoerceTone(DependencyObject d, object baseValue)
+        => baseValue is DemoTone.Danger ? DemoTone.Primary : baseValue;
+}
+
+public sealed class SelfHostedPopupWpfControl : System.Windows.Controls.Border
+{
+    private readonly System.Windows.Controls.Primitives.Popup _hostPopup;
+
+    public SelfHostedPopupWpfControl()
+    {
+        Width = 100;
+        Height = 32;
+        Background = System.Windows.Media.Brushes.Gold;
+        _hostPopup = new System.Windows.Controls.Primitives.Popup { Child = this };
+    }
+}
+
+[System.Windows.TemplateVisualState(GroupName = "ActivationStates", Name = "Active")]
+[System.Windows.TemplateVisualState(GroupName = "ActivationStates", Name = "Inactive")]
+public sealed class ActiveFirstVisualStateControl : Microsoft.Maui.Controls.View
+{
+    public bool IsActive { get; set; }
+}
+
+public sealed class ThrowingMeasureWpfControl : System.Windows.FrameworkElement
+{
+    protected override System.Windows.Size MeasureOverride(System.Windows.Size availableSize)
+        => throw new InvalidOperationException("Simulated mid-Measure layout abort");
 }

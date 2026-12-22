@@ -24,17 +24,17 @@ For each constructible component, `ComponentStateMachineBuilder.Build(type, maxS
 
 - **Boolean axes (`StateAxisKind.Boolean`).** Public read/write `bool` and `bool?` state properties declared by the library (skipping read-only WPF `DependencyProperty` wrappers) plus core control flags (`IsEnabled`, `IsChecked`, `IsToggled`, `IsIndeterminate`, `IsSelected`, `IsExpanded`, `IsReadOnly`, `IsRunning`, `IsPassword`, `IsThreeState`, `IsDefault`, `IsCancel`, `IsPressed`). When a nullable property defaults to `null`, `null` is preserved at index `0` of `Values`.
 - **Enum axes (`StateAxisKind.Enum`).** Public read/write enum and nullable enum properties (`2` to `12` variants) such as severity, appearance, shape, size, orientation, or placement.
-- **Visual state axes (`StateAxisKind.VisualState`).** States declared via `[TemplateVisualState(GroupName=..., Name=...)]` metadata.
+- **Visual state axes (`StateAxisKind.VisualState`).** States declared via `[TemplateVisualState(GroupName=..., Name=...)]` metadata, anchored at index `0` to the live `VisualStateGroup.CurrentState` (or canonical default state names such as `Normal`, `Default`, `Inactive`, `Closed`) rather than arbitrary attribute order.
 
 When `RawStateSpaceSize <= maxStatesPerComponent`, `ComponentStateMachine.IsExhaustive` is `true` and `tryEveryInputInEveryState: true` emits every single-axis input edge from every state (`States.Count * sum(axis.Values.Count - 1)` directed transitions) ordered via Hierholzer's Eulerian circuit algorithm so consecutive transitions chain with zero redundant state seeks. When a component exceeds the state cap, `IsExhaustive` is `false` and the generator guarantees **100% coverage of every individual value on every axis** while avoiding conflicting `Minimum*` / `Maximum*` range mutations in the same bucket. Pass `ModelTestOptions.Exhaustive()` (or `--exhaustive` on the CLI) to remove both the state and transition caps.
 
 ### 3. Live stateful transition walks and five oracles
 
-Instead of creating a fresh control per state, `LibraryModelTestRunner` mounts and renders `s0` once so implicit WPF/MAUI `Style` setters are captured in the baseline state, keeps the live control mounted across transitions (settling both WPF `TimeManager` and MAUI `IAnimationManager` animations via deterministic virtual clocks), and checks five oracles:
+Instead of creating a fresh control per state, `LibraryModelTestRunner` skips self-hosted elements whose `Parent` is already set by their constructor, mounts and renders `s0` once so implicit WPF/MAUI `Style` setters are captured in the baseline state, keeps the live control mounted across transitions (settling both WPF `TimeManager` and MAUI `IAnimationManager` animations via deterministic virtual clocks), and checks five oracles:
 
-- **`PropertyConformance`.** After every transition, reads back each mutated property from the live instance and flags silently ignored setters or unexpected clobbering.
-- **`RoundTripVisualInvariance`.** Transitions `s0 -> sK -> s0` on the same live instance and verifies the returned `PixelSha256` matches initial `s0`, catching dirty invalidation bugs and leaked visual states.
-- **`Commutativity`.** Runs `Set A then Set B` on one live instance and `Set B then Set A` on a second live instance for non-conflicting axis pairs, flagging property or pixel divergence caused by order-dependent setters.
+- **`PropertyConformance`.** After every transition, reads back each mutated property from the live instance and flags silently ignored setters or unexpected clobbering while respecting framework-declared WPF `CoerceValueCallback` and MAUI `BindableProperty.CoerceValue` callbacks.
+- **`RoundTripVisualInvariance`.** Runs `s0 -> sK -> s0` on the clean baseline instance before the multi-transition walk, guarding against intentional domain-data side effects (`Value`, `Text`, `DisplayTime`, `Selected*`) and verifying visual determinism via a self-consistency re-render so only genuine dirty-invalidation or visual-state leaks are flagged.
+- **`Commutativity`.** Runs `Set A then Set B` on one live instance and `Set B then Set A` on a second live instance for non-conflicting axis pairs, verifying determinism on pixel divergences and flagging order-dependent setters.
 - **`RuntimeFault`.** Records any exception thrown by a property setter, visual-state transition, render pass, or uncaught `async void` callback instead of dropping errors silently. When baseline `s0` and two consecutive transitions all throw hard render exceptions, the runner short-circuits the unrenderable control cleanly after recording the faults.
 - **`SpecOracle`.** Accepts an optional `Func<object, ComponentState, RenderArtifact, IReadOnlyList<string>>` callback on `ModelTestOptions` so a design-system compiler can assert exact Figma or token expectations at every step.
 
@@ -55,16 +55,16 @@ Measured in `Release` mode on Linux x64 (`.NET 10.0.15`, 4 vCPUs, `360x180` CI h
 
 | Framework | Library | Components (rendered / discovered) | Exhaustive / constructible | States | Live transitions | Oracle checks (passed / total) | Violations | Time to test |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| WPF | WPF-UI `4.3.0` | `64 / 68` | `40 / 65` | `420` | `1,034` | `1,233 / 1,246` | `13` | `4.46 s` |
-| WPF | MaterialDesignInXAML `5.4.0` | `42 / 44` | `27 / 42` | `294` | `714` | `825 / 839` | `14` | `5.01 s` |
-| WPF | MahApps.Metro `3.0.0` | `69 / 78` | `40 / 69` | `512` | `1,076` | `1,569 / 1,592` | `23` | `5.15 s` |
-| WPF | HandyControl `3.5.1` | `119 / 124` | `92 / 119` | `683` | `1,787` | `2,064 / 2,076` | `12` | `7.99 s` |
-| WPF | ModernWpfUI `0.9.6` | `40 / 44` | `24 / 41` | `286` | `718` | `835 / 868` | `33` | `2.62 s` |
-| .NET MAUI | UraniumUI.Material `3.0.0` | `21 / 24` | `10 / 21` | `185` | `466` | `584 / 604` | `20` | `913 ms` |
-| .NET MAUI | AlohaKit `1.0.100` | `18 / 20` | `13 / 19` | `118` | `302` | `362 / 368` | `6` | `334 ms` |
-| .NET MAUI | Syncfusion.Maui.Toolkit `1.0.13` | `43 / 55` | `10 / 44` | `454` | `996` | `1,488 / 1,506` | `18` | `1.72 s` |
-| .NET MAUI | CommunityToolkit.Maui `14.2.2` | `8 / 9` | `6 / 8` | `50` | `136` | `149 / 152` | `3` | `139 ms` |
-| **Total** | **9 unmodified libraries** | **`424 / 466`** | **`262 / 428`** | **`3,002`** | **`7,229`** | **`9,109 / 9,251`** | **`142`** | **`28.33 s`** |
+| WPF | WPF-UI `4.3.0` | `64 / 66` | `40 / 64` | `420` | `1,032` | `1,235 / 1,240` | `5` | `4.85 s` |
+| WPF | MaterialDesignInXAML `5.4.0` | `42 / 44` | `27 / 42` | `294` | `714` | `833 / 838` | `5` | `5.80 s` |
+| WPF | MahApps.Metro `3.0.0` | `69 / 78` | `40 / 69` | `512` | `1,076` | `1,583 / 1,584` | `1` | `5.37 s` |
+| WPF | HandyControl `3.5.1` | `118 / 124` | `92 / 118` | `671` | `1,763` | `2,033 / 2,038` | `5` | `7.65 s` |
+| WPF | ModernWpfUI `0.9.6` | `40 / 44` | `24 / 41` | `286` | `718` | `840 / 868` | `28` | `3.01 s` |
+| .NET MAUI | UraniumUI.Material `3.0.0` | `21 / 24` | `10 / 21` | `185` | `466` | `585 / 605` | `20` | `885 ms` |
+| .NET MAUI | AlohaKit `1.0.100` | `18 / 20` | `13 / 19` | `118` | `302` | `362 / 365` | `3` | `349 ms` |
+| .NET MAUI | Syncfusion.Maui.Toolkit `1.0.13` | `43 / 55` | `10 / 44` | `454` | `996` | `1,493 / 1,501` | `8` | `1.72 s` |
+| .NET MAUI | CommunityToolkit.Maui `14.2.2` | `8 / 9` | `6 / 8` | `50` | `136` | `149 / 152` | `3` | `140 ms` |
+| **Total** | **9 unmodified libraries** | **`423 / 464`** | **`262 / 426`** | **`2,990`** | **`7,203`** | **`9,113 / 9,191`** | **`78`** | **`29.77 s`** |
 
 ## Running on your own design system (with a custom spec oracle)
 

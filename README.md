@@ -196,13 +196,13 @@ var (artifact, layoutTree) = engine.RenderViewWithTree(
 
 Measured results on Linux x64:
 
-- 45 of 45 xUnit property-based, differential (WPF vs MAUI, warm vs ephemeral, pooled vs fresh, 4-core parallel vs sequential), stateful model-based FSM, virtual-clock animation, and behavioral coverage tests pass in 5 seconds.
-- Coverlet line coverage: `XamlHeadless.Core` 100.0% (418/418), `XamlHeadless.Diagnostics` 93.2% (1,924/2,064), `XamlHeadless.Wpf` 93.2% (1,256/1,348), `XamlHeadless.Maui` 87.3% (3,998/4,580).
+- 51 of 51 xUnit property-based, differential (WPF vs MAUI, warm vs ephemeral, pooled vs fresh, 4-core parallel vs sequential), stateful model-based FSM, virtual-clock animation, fault-recovery, and behavioral coverage tests pass in 5 seconds.
+- Coverlet line coverage: `XamlHeadless.Core` 100.0% (418/418), `XamlHeadless.Wpf` 93.7% (1,280/1,366), `XamlHeadless.Diagnostics` 92.3% (2,136/2,314), `XamlHeadless.Maui` 87.3% (3,998/4,580).
 - 30 of 30 conformance tests pass (18 MAUI and 12 WPF), including 5 consecutive bit-exact SHA-256 runs.
 - 17 of 17 real scenes across 9 unmodified libraries pass with 100.0% engine coverage, 1,743 visual nodes, 717 leaves, 0 errors, and 0 warnings.
 - 3 of 3 controlled fault-injection proofs catch `DS003`, `ASY001`, and `RND002`.
 - 10 hot rendering methods pass compiled IL auditing with 0 `box` opcodes.
-- Stateful model-based testing traverses 424 components (262 exhaustive and 166 bounded), 3,002 states, 7,229 live-instance transitions, and 9,251 oracle checks (98.5% pass rate, 142 genuine upstream violations) across all 9 unmodified libraries in 28.33 seconds.
+- Stateful model-based testing traverses 423 components (262 exhaustive and 164 bounded), 2,990 states, 7,203 live-instance transitions, and 9,191 oracle checks (99.2% pass rate, 78 upstream violations, 0 round-trip visual drifts) across all 9 unmodified libraries in 29.77 seconds.
 - 150+ exported Win32 C functions intercept 25 live calls across 15 unique Win32 APIs during verification.
 
 ## Benchmarks
@@ -239,16 +239,16 @@ Measured in `Release` mode on Linux x64 (`.NET 10.0.15`, 4 vCPUs, `360x180` CI h
 
 | Framework | Library | Version | Components (rendered / discovered) | Exhaustive / constructible | States | Live transitions | Oracle checks (passed / total) | Violations | Time to test |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| WPF | [WPF-UI (`Wpf.Ui`)](https://github.com/lepoco/wpfui) | `4.3.0` | `64 / 68` | `40 / 65` | `420` | `1,034` | `1,233 / 1,246` | `13` | `4.46 s` |
-| WPF | [MaterialDesignInXAML](https://github.com/MaterialDesignInXAML/MaterialDesignInXamlToolkit) | `5.4.0` | `42 / 44` | `27 / 42` | `294` | `714` | `825 / 839` | `14` | `5.01 s` |
-| WPF | [MahApps.Metro](https://github.com/MahApps/MahApps.Metro) and ControlzEx | `3.0.0` | `69 / 78` | `40 / 69` | `512` | `1,076` | `1,569 / 1,592` | `23` | `5.15 s` |
-| WPF | [HandyControl](https://github.com/HandyOrg/HandyControl) | `3.5.1` | `119 / 124` | `92 / 119` | `683` | `1,787` | `2,064 / 2,076` | `12` | `7.99 s` |
-| WPF | [ModernWpfUI](https://github.com/Kinnara/ModernWpf) | `0.9.6` | `40 / 44` | `24 / 41` | `286` | `718` | `835 / 868` | `33` | `2.62 s` |
-| .NET MAUI | [UraniumUI.Material](https://github.com/enisn/UraniumUI) and MaterialSymbols | `3.0.0` | `21 / 24` | `10 / 21` | `185` | `466` | `584 / 604` | `20` | `913 ms` |
-| .NET MAUI | [AlohaKit](https://github.com/jsuarezruiz/AlohaKit) | `1.0.100` | `18 / 20` | `13 / 19` | `118` | `302` | `362 / 368` | `6` | `334 ms` |
-| .NET MAUI | [Syncfusion.Maui.Toolkit](https://github.com/syncfusion/maui-toolkit) | `1.0.13` | `43 / 55` | `10 / 44` | `454` | `996` | `1,488 / 1,506` | `18` | `1.72 s` |
-| .NET MAUI | [CommunityToolkit.Maui](https://github.com/CommunityToolkit/Maui) and SkiaSharp | `14.2.2` | `8 / 9` | `6 / 8` | `50` | `136` | `149 / 152` | `3` | `139 ms` |
-| **Total** | **9 unmodified MIT libraries** | | **`424 / 466`** | **`262 / 428`** | **`3,002`** | **`7,229`** | **`9,109 / 9,251`** | **`142`** | **`28.33 s`** |
+| WPF | [WPF-UI (`Wpf.Ui`)](https://github.com/lepoco/wpfui) | `4.3.0` | `64 / 66` | `40 / 64` | `420` | `1,032` | `1,235 / 1,240` | `5` | `4.85 s` |
+| WPF | [MaterialDesignInXAML](https://github.com/MaterialDesignInXAML/MaterialDesignInXamlToolkit) | `5.4.0` | `42 / 44` | `27 / 42` | `294` | `714` | `833 / 838` | `5` | `5.80 s` |
+| WPF | [MahApps.Metro](https://github.com/MahApps/MahApps.Metro) and ControlzEx | `3.0.0` | `69 / 78` | `40 / 69` | `512` | `1,076` | `1,583 / 1,584` | `1` | `5.37 s` |
+| WPF | [HandyControl](https://github.com/HandyOrg/HandyControl) | `3.5.1` | `118 / 124` | `92 / 118` | `671` | `1,763` | `2,033 / 2,038` | `5` | `7.65 s` |
+| WPF | [ModernWpfUI](https://github.com/Kinnara/ModernWpf) | `0.9.6` | `40 / 44` | `24 / 41` | `286` | `718` | `840 / 868` | `28` | `3.01 s` |
+| .NET MAUI | [UraniumUI.Material](https://github.com/enisn/UraniumUI) and MaterialSymbols | `3.0.0` | `21 / 24` | `10 / 21` | `185` | `466` | `585 / 605` | `20` | `885 ms` |
+| .NET MAUI | [AlohaKit](https://github.com/jsuarezruiz/AlohaKit) | `1.0.100` | `18 / 20` | `13 / 19` | `118` | `302` | `362 / 365` | `3` | `349 ms` |
+| .NET MAUI | [Syncfusion.Maui.Toolkit](https://github.com/syncfusion/maui-toolkit) | `1.0.13` | `43 / 55` | `10 / 44` | `454` | `996` | `1,493 / 1,501` | `8` | `1.72 s` |
+| .NET MAUI | [CommunityToolkit.Maui](https://github.com/CommunityToolkit/Maui) and SkiaSharp | `14.2.2` | `8 / 9` | `6 / 8` | `50` | `136` | `149 / 152` | `3` | `140 ms` |
+| **Total** | **9 unmodified MIT libraries** | | **`423 / 464`** | **`262 / 426`** | **`2,990`** | **`7,203`** | **`9,113 / 9,191`** | **`78`** | **`29.77 s`** |
 
 ## Known limits
 

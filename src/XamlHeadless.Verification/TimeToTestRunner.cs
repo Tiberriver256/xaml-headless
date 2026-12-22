@@ -129,7 +129,8 @@ public static class TimeToTestRunner
                                        || typeof(System.Windows.Controls.Page).IsAssignableFrom(t)
                                        || typeof(System.Windows.Controls.Primitives.Popup).IsAssignableFrom(t)
                                        || typeof(System.Windows.Controls.ToolTip).IsAssignableFrom(t)
-                                       || typeof(System.Windows.Controls.ContextMenu).IsAssignableFrom(t),
+                                       || typeof(System.Windows.Controls.ContextMenu).IsAssignableFrom(t)
+                                       || typeof(System.Windows.Controls.VirtualizingPanel).IsAssignableFrom(t),
                 renderState: (instance, state, sceneId) =>
                 {
                     var fe = (FrameworkElement)instance;
