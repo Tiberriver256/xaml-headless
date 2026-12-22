@@ -140,3 +140,9 @@ DiagnosticsReport report = VisualDiagnosticsAnalyzer.Analyze(
 
 - `CausalProfiler.ProfilePipeline(Func<RenderPhaseTimings> runOnce, int warmupRuns = 2, int measuredRuns = 6)`. Returns `List<CausalPhaseProfile>` with phase shares, Amdahl bounds, and virtual-speedup sensitivity.
 - `CausalProfiler.AuditAssemblyIl(Assembly assembly, IReadOnlySet<string>? methodFilter = null)`. Returns `List<IlMethodAudit>` counting IL size, `box`, `newobj`, `newarr`, and `callvirt` opcodes.
+
+### `ComponentStateMachineBuilder` and `LibraryModelTestRunner`
+
+- `ComponentStateMachineBuilder.Build(Type componentType, int maxStatesPerComponent = 24)`. Reverse-engineers `StateAxis` (Boolean, Enum, VisualState), `ComponentState`, and `StateTransition` graphs with 100% axis-value coverage.
+- `LibraryModelTestRunner.DiscoverComponentTypes(Assembly assembly, Type baseControlType, Func<Type, bool>? excludePredicate = null)`. Discovers all public concrete components in an assembly.
+- `LibraryModelTestRunner.RunForAssembly(...)` / `RunForTypes(...)`. Traverses every component state machine headlessly under a scoped `CapturingSynchronizationContext` and returns `LibraryTimeToTestReport` with exact wall-clock **Time to test**.

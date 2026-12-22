@@ -1,0 +1,349 @@
+using System.Windows;
+using Microsoft.Maui.Controls;
+using XamlHeadless.Core;
+using XamlHeadless.Diagnostics;
+using XamlHeadless.Maui;
+using XamlHeadless.Wpf;
+using Xunit;
+
+namespace XamlHeadless.Tests;
+
+[Collection("HeadlessSerial")]
+public sealed class ModelBasedTestingTests : IDisposable
+{
+    private readonly string _tempDir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "xaml_headless_mbt_" + Guid.NewGuid().ToString("N")[..8]);
+
+    public ModelBasedTestingTests() => Directory.CreateDirectory(_tempDir);
+
+    public void Dispose()
+    {
+        if (Directory.Exists(_tempDir))
+            Directory.Delete(_tempDir, recursive: true);
+    }
+
+    public enum DemoSeverity { Info, Warning, Critical }
+    public enum DemoSize { Small, Medium, Large }
+
+    public sealed class FakeStatefulMauiControl : Microsoft.Maui.Controls.Button
+    {
+        public DemoSeverity Severity { get; set; } = DemoSeverity.Info;
+        public DemoSize ControlSize { get; set; } = DemoSize.Medium;
+        public bool IsCompact { get; set; }
+    }
+
+    public sealed class HighDimensionalMauiControl : Microsoft.Maui.Controls.View
+    {
+        public bool Flag0 { get; set; }
+        public bool Flag1 { get; set; }
+        public bool Flag2 { get; set; }
+        public bool Flag3 { get; set; }
+        public bool Flag4 { get; set; }
+        public bool Flag5 { get; set; }
+        public bool Flag6 { get; set; }
+        public bool Flag7 { get; set; }
+        public bool Flag8 { get; set; }
+        public bool Flag9 { get; set; }
+    }
+
+    public abstract class AbstractUnconstructibleControl : Microsoft.Maui.Controls.View { }
+
+    [Fact]
+    public void ReverseEngineerStateMachine_DiscoversBoolEnumAndVisualStateAxes_AndBuildsConnectedTransitionGraph()
+    {
+        var machine = ComponentStateMachineBuilder.Build(typeof(FakeStatefulMauiControl), maxStatesPerComponent: 64);
+
+        Assert.Equal(nameof(FakeStatefulMauiControl), machine.ComponentName);
+        Assert.Contains(machine.Axes, a => a.Name == nameof(FakeStatefulMauiControl.Severity) && a.Kind == StateAxisKind.Enum && a.Values.Count == 3);
+        Assert.Contains(machine.Axes, a => a.Name == nameof(FakeStatefulMauiControl.ControlSize) && a.Kind == StateAxisKind.Enum && a.Values.Count == 3);
+        Assert.Contains(machine.Axes, a => a.Name == nameof(FakeStatefulMauiControl.IsCompact) && a.Kind == StateAxisKind.Boolean && a.Values.Count == 2);
+        Assert.Contains(machine.Axes, a => a.Name == "IsEnabled" && a.Kind == StateAxisKind.Boolean && a.Values.Count == 2);
+
+        // Exhaustive states or full-axis-covering states must visit EVERY value of EVERY discovered axis
+        Assert.True(machine.States.Count >= 6);
+        Assert.True(machine.Transitions.Count >= machine.States.Count - 1);
+
+        foreach (var axis in machine.Axes)
+        {
+            foreach (var expectedValue in axis.Values)
+            {
+                bool visited = machine.States.Any(s =>
+                    s.Assignments.TryGetValue(axis.Name, out var actual) && Equals(actual, expectedValue));
+                Assert.True(visited, $"Axis '{axis.Name}' value '{expectedValue}' was not covered by generated states.");
+            }
+        }
+    }
+
+    [Fact]
+    public void ReverseEngineerStateMachine_BoundsCombinatorialExplosion_WhileGuaranteeingFullAxisValueCoverage()
+    {
+        var machine = ComponentStateMachineBuilder.Build(typeof(HighDimensionalMauiControl), maxStatesPerComponent: 24);
+
+        Assert.True(machine.RawStateSpaceSize >= 1024);
+        Assert.InRange(machine.States.Count, 2, 24);
+
+        foreach (var axis in machine.Axes)
+        {
+            foreach (var val in axis.Values)
+            {
+                bool covered = machine.States.Any(s =>
+                    s.Assignments.TryGetValue(axis.Name, out var actual) && Equals(actual, val));
+                Assert.True(covered, $"Axis '{axis.Name}' value '{val}' missed under state cap.");
+            }
+        }
+    }
+
+    [Fact]
+    public void ModelBasedRunner_MauiControls_RendersEveryDiscoveredState_AndMeasuresTimeToTest()
+    {
+        using var engine = new HeadlessMauiEngine();
+        var options = HeadlessRenderOptions.ForMaui(PlatformProfileKind.MauiWindows, 360, 180, 1.0, TargetTheme.Light).InCiHashMode();
+        engine.ConfigureEnvironment(options);
+
+        Type[] candidates =
+        [
+            typeof(FakeStatefulMauiControl),
+            typeof(Microsoft.Maui.Controls.Switch),
+            typeof(Microsoft.Maui.Controls.CheckBox),
+            typeof(AbstractUnconstructibleControl)
+        ];
+
+        var report = LibraryModelTestRunner.RunForTypes(
+            libraryName: "TestMauiKit",
+            assemblyName: typeof(FakeStatefulMauiControl).Assembly.GetName().Name!,
+            framework: ".NET MAUI",
+            candidateTypes: candidates,
+            baseControlType: typeof(Microsoft.Maui.Controls.View),
+            renderState: (instance, state, sceneId) =>
+            {
+                var view = (Microsoft.Maui.Controls.View)instance;
+                if (view is Microsoft.Maui.Controls.Button b && string.IsNullOrEmpty(b.Text))
+                    b.Text = "Sample";
+                return engine.RenderView("MBT", sceneId, view, options, _tempDir);
+            },
+            maxStatesPerComponent: 16);
+
+        Assert.Equal("TestMauiKit", report.LibraryName);
+        Assert.Equal(4, report.DiscoveredComponents);
+        Assert.Equal(3, report.ConstructibleComponents);
+        Assert.Equal(3, report.RenderedComponents);
+        Assert.True(report.TotalStatesRendered >= 10);
+        Assert.True(report.TotalTransitionsExecuted >= report.TotalStatesRendered - report.RenderedComponents);
+        Assert.True(report.DistinctVisualDigests >= 4);
+        Assert.True(report.TotalElapsedMs > 0);
+        Assert.Equal(0, report.FailedRenders);
+    }
+
+    [Fact]
+    public void ModelBasedRunner_WpfControls_RendersEveryDiscoveredState_AndMeasuresTimeToTest()
+    {
+        var options = HeadlessRenderOptions.ForWpf(360, 180, 1.0, TargetTheme.Light).InCiHashMode();
+
+        var report = StaThreadRunner.Run(() =>
+        {
+            using var engine = new HeadlessWpfEngine();
+            Type[] candidates =
+            [
+                typeof(System.Windows.Controls.Button),
+                typeof(System.Windows.Controls.CheckBox),
+                typeof(System.Windows.Controls.ProgressBar)
+            ];
+
+            return LibraryModelTestRunner.RunForTypes(
+                libraryName: "TestWpfKit",
+                assemblyName: typeof(System.Windows.Controls.Button).Assembly.GetName().Name!,
+                framework: "WPF",
+                candidateTypes: candidates,
+                baseControlType: typeof(FrameworkElement),
+                renderState: (instance, state, sceneId) =>
+                {
+                    var fe = (FrameworkElement)instance;
+                    if (fe is System.Windows.Controls.ContentControl cc && cc.Content is null)
+                        cc.Content = fe.GetType().Name;
+                    if (fe is System.Windows.Controls.ProgressBar pb)
+                        pb.Value = 60;
+                    return engine.RenderElement("MBT", sceneId, fe, options, _tempDir);
+                },
+                maxStatesPerComponent: 12);
+        });
+
+        Assert.Equal(3, report.ConstructibleComponents);
+        Assert.Equal(3, report.RenderedComponents);
+        Assert.True(report.TotalStatesRendered >= 8);
+        Assert.True(report.DistinctVisualDigests >= 3);
+        Assert.True(report.TotalElapsedMs > 0);
+        Assert.Equal(0, report.FailedRenders);
+    }
+
+    public sealed class AsyncVoidThrowingMauiControl : Microsoft.Maui.Controls.Button
+    {
+        private bool _triggersAsyncFault;
+        public bool TriggersAsyncFault
+        {
+            get => _triggersAsyncFault;
+            set
+            {
+                _triggersAsyncFault = value;
+                if (value)
+                    FireAndForgetFault();
+            }
+        }
+
+        private static async void FireAndForgetFault()
+        {
+            await Task.Yield();
+            throw new NullReferenceException("Simulated control async void fault");
+        }
+    }
+
+    [Fact]
+    public void ModelBasedRunner_ContainsAsyncVoidPropertyFaults_WithoutCrashingProcess()
+    {
+        using var engine = new HeadlessMauiEngine();
+        var options = HeadlessRenderOptions.ForMaui(PlatformProfileKind.MauiWindows, 300, 140, 1.0, TargetTheme.Light).InCiHashMode();
+        engine.ConfigureEnvironment(options);
+
+        var report = LibraryModelTestRunner.RunForTypes(
+            libraryName: "AsyncFaultKit",
+            assemblyName: typeof(AsyncVoidThrowingMauiControl).Assembly.GetName().Name!,
+            framework: ".NET MAUI",
+            candidateTypes: [typeof(AsyncVoidThrowingMauiControl)],
+            baseControlType: typeof(Microsoft.Maui.Controls.View),
+            renderState: (instance, _, sceneId) => engine.RenderView("MBT", sceneId, (Microsoft.Maui.Controls.View)instance, options, _tempDir),
+            maxStatesPerComponent: 8);
+
+        Assert.Equal(1, report.RenderedComponents);
+        Assert.True(report.TotalStatesRendered >= 2);
+        Assert.Equal(0, report.FailedRenders);
+    }
+
+    [Fact]
+    public void MauiEngine_InfiniteRepeatingAnimation_TerminatesWithinVirtualTickBudget()
+    {
+        using var engine = new HeadlessMauiEngine();
+        var options = HeadlessRenderOptions.ForMaui(PlatformProfileKind.MauiAndroid, 240, 120, 1.0).InCiHashMode();
+        engine.ConfigureEnvironment(options);
+
+        var box = new Microsoft.Maui.Controls.BoxView { WidthRequest = 60, HeightRequest = 30, Color = Microsoft.Maui.Graphics.Colors.CornflowerBlue };
+        box.Loaded += (_, _) =>
+        {
+            var anim = new Microsoft.Maui.Controls.Animation(v => box.Opacity = 0.5 + 0.5 * v, 0, 1);
+            anim.Commit(box, "InfiniteShimmer", length: 200, repeat: () => true);
+        };
+
+        var art = engine.RenderView("MBT", "InfiniteAnim", box, options, _tempDir);
+        Assert.False(string.IsNullOrEmpty(art.PixelSha256));
+        Assert.True(art.RenderTimeMs < 2000);
+    }
+
+    [Fact]
+    public void ReverseEngineerStateMachine_BucketsHighDimensionalAxes_AndAvoidsMinMaxRangeConflicts()
+    {
+        var probe = new RangeAnchoredControl();
+        var machine = ComponentStateMachineBuilder.Build(typeof(RangeAnchoredControl), maxStatesPerComponent: 5, defaultInstance: probe);
+
+        Assert.Throws<ArgumentOutOfRangeException>(() => ComponentStateMachineBuilder.Build(typeof(RangeAnchoredControl), maxStatesPerComponent: 0));
+        Assert.Equal(typeof(RangeAnchoredControl), machine.ComponentType);
+        Assert.Contains(machine.Axes, a => a.Kind == StateAxisKind.VisualState && a.Values.Contains("PointerOver") && a.VisualStateGroup == "CommonStates");
+        Assert.Equal(DemoRangeMode.Century, machine.States[0].Assignments[nameof(RangeAnchoredControl.MaximumDisplayMode)]);
+        Assert.Equal(DemoRangeMode.Month, machine.States[0].Assignments[nameof(RangeAnchoredControl.MinimumDisplayMode)]);
+        Assert.Equal(5, machine.States.Count);
+        Assert.All(machine.Transitions, t =>
+        {
+            Assert.True(t.FromStateId >= 0);
+            Assert.True(t.ToStateId > 0);
+            Assert.False(string.IsNullOrWhiteSpace(t.Trigger));
+        });
+
+        // No single bucket should simultaneously move both MinimumDisplayMode and MaximumDisplayMode off baseline
+        foreach (var state in machine.States)
+        {
+            Assert.False(string.IsNullOrWhiteSpace(state.Label));
+            bool minChanged = !Equals(state.Assignments[nameof(RangeAnchoredControl.MinimumDisplayMode)], DemoRangeMode.Month);
+            bool maxChanged = !Equals(state.Assignments[nameof(RangeAnchoredControl.MaximumDisplayMode)], DemoRangeMode.Century);
+            Assert.False(minChanged && maxChanged, $"State '{state.Label}' mutated Minimum and Maximum range bounds simultaneously.");
+        }
+    }
+
+    [Fact]
+    public void ModelBasedRunner_RunForAssembly_DiscoversTypesAndRecordsCtorAndRenderFailures()
+    {
+        var discovered = LibraryModelTestRunner.DiscoverComponentTypes(
+            typeof(RangeAnchoredControl).Assembly,
+            typeof(Microsoft.Maui.Controls.View),
+            excludePredicate: t => t != typeof(RangeAnchoredControl) && t != typeof(ThrowingCtorMauiControl));
+
+        Assert.Equal(2, discovered.Count);
+
+        using var engine = new HeadlessMauiEngine();
+        var options = HeadlessRenderOptions.ForMaui(PlatformProfileKind.MauiWindows, 240, 120, 1.0).InCiHashMode();
+        engine.ConfigureEnvironment(options);
+
+        int preparedCount = 0;
+        var appliedVsmStates = new List<string>();
+
+        var report = LibraryModelTestRunner.RunForAssembly(
+            libraryName: "AssemblyDiscoveryTest",
+            assembly: typeof(RangeAnchoredControl).Assembly,
+            framework: ".NET MAUI",
+            baseControlType: typeof(Microsoft.Maui.Controls.View),
+            renderState: (instance, state, sceneId) =>
+            {
+                if (state.Id == 1)
+                    throw new InvalidOperationException("Simulated render fault on state 1");
+                return engine.RenderView("MBT", sceneId, (Microsoft.Maui.Controls.View)instance, options, _tempDir);
+            },
+            maxStatesPerComponent: 4,
+            excludePredicate: t => t != typeof(RangeAnchoredControl) && t != typeof(ThrowingCtorMauiControl),
+            applyVisualState: (_, stateName) => appliedVsmStates.Add(stateName),
+            prepareInstance: _ => preparedCount++);
+
+        Assert.Equal("AssemblyDiscoveryTest", report.LibraryName);
+        Assert.Equal(typeof(RangeAnchoredControl).Assembly.GetName().Name, report.AssemblyName);
+        Assert.Equal(".NET MAUI", report.Framework);
+        Assert.Equal(2, report.DiscoveredComponents);
+        Assert.Equal(1, report.ConstructibleComponents);
+        Assert.Equal(1, report.RenderedComponents);
+        Assert.Equal(1, report.FailedRenders);
+        Assert.True(report.TotalAxes >= 8);
+        Assert.True(report.TotalRawStateSpace > 0);
+        Assert.True(report.AvgMsPerState >= 0);
+        Assert.True(preparedCount >= 4);
+        Assert.NotEmpty(appliedVsmStates);
+
+        var ctorSkipped = Assert.Single(report.Components, c => c.ComponentName == nameof(ThrowingCtorMauiControl));
+        Assert.Contains("Ctor threw", ctorSkipped.SkipOrErrorReason);
+        Assert.Equal(0, ctorSkipped.StatesRendered);
+
+        var rangeComp = Assert.Single(report.Components, c => c.ComponentName == nameof(RangeAnchoredControl));
+        Assert.Equal(3, rangeComp.StatesRendered);
+        Assert.Equal(1, rangeComp.FailedStates);
+        Assert.Equal(2, rangeComp.TransitionsExecuted);
+        Assert.True(rangeComp.AxisCount >= 8);
+        Assert.True(rangeComp.RawStateSpaceSize > 0);
+        Assert.True(rangeComp.DistinctDigests >= 1);
+        Assert.True(rangeComp.ElapsedMs >= 0);
+        Assert.Null(rangeComp.SkipOrErrorReason);
+    }
+}
+
+public enum DemoRangeMode { Month, Year, Decade, Century }
+
+[System.Windows.TemplateVisualState(GroupName = "CommonStates", Name = "Normal")]
+[System.Windows.TemplateVisualState(GroupName = "CommonStates", Name = "PointerOver")]
+[System.Windows.TemplateVisualState(GroupName = "CommonStates", Name = "Disabled")]
+public sealed class RangeAnchoredControl : Microsoft.Maui.Controls.View
+{
+    public DemoRangeMode MinimumDisplayMode { get; set; } = DemoRangeMode.Month;
+    public DemoRangeMode MaximumDisplayMode { get; set; } = DemoRangeMode.Century;
+    public bool OptA { get; set; }
+    public bool OptB { get; set; }
+    public bool OptC { get; set; }
+    public bool OptD { get; set; }
+    public bool OptE { get; set; }
+    public bool OptF { get; set; }
+}
+
+public sealed class ThrowingCtorMauiControl : Microsoft.Maui.Controls.View
+{
+    public ThrowingCtorMauiControl() => throw new InvalidOperationException("Simulated ctor failure");
+}

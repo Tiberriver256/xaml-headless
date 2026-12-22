@@ -4,12 +4,30 @@ using System.Text.Json.Serialization;
 using XamlHeadless.Core;
 using XamlHeadless.Verification;
 
-var outputDir = args.Length > 0
-    ? Path.GetFullPath(args[0])
+bool timeToTestOnly = args.Contains("--time-to-test", StringComparer.OrdinalIgnoreCase);
+var positionalArgs = args.Where(a => !a.StartsWith("--", StringComparison.Ordinal)).ToArray();
+var outputDir = positionalArgs.Length > 0
+    ? Path.GetFullPath(positionalArgs[0])
     : Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../../output/verification"));
 var tempDir = Path.Combine(outputDir, "scratch");
 Directory.CreateDirectory(outputDir);
 Directory.CreateDirectory(tempDir);
+
+if (timeToTestOnly)
+{
+    Console.WriteLine("Running Reflection-Based Model-Based Testing (Time to Test across 9 Libraries)...");
+    Console.WriteLine($"  {"Library",-24} {"Fw",-10} {"Disc",5} {"Built",5} {"Rend",5} {"Axes",5} {"States",7} {"Trans",6} {"Digests",7} {"Fail",5} {"Time to Test",13}");
+    Console.WriteLine("  " + new string('-', 104));
+    var reports = TimeToTestRunner.RunAllLibraries(tempDir, maxStatesPerComponent: 12, onLibraryCompleted: r =>
+    {
+        string elapsed = r.TotalElapsedMs >= 1000 ? $"{r.TotalElapsedMs / 1000.0:F2}s" : $"{r.TotalElapsedMs:F0}ms";
+        Console.WriteLine($"  {r.LibraryName,-24} {r.Framework,-10} {r.DiscoveredComponents,5} {r.ConstructibleComponents,5} {r.RenderedComponents,5} {r.TotalAxes,5} {r.TotalStatesRendered,7} {r.TotalTransitionsExecuted,6} {r.DistinctVisualDigests,7} {r.FailedRenders,5} {elapsed,13}");
+        Console.Out.Flush();
+    });
+    double totalSec = reports.Sum(r => r.TotalElapsedMs) / 1000.0;
+    Console.WriteLine($"  => Total across 9 libraries: {reports.Sum(r => r.RenderedComponents)} components, {reports.Sum(r => r.TotalStatesRendered)} states, {reports.Sum(r => r.TotalTransitionsExecuted)} transitions in {totalSec:F2}s");
+    return reports.All(r => r.RenderedComponents > 0) ? 0 : 1;
+}
 
 Console.WriteLine("========================================================================");
 Console.WriteLine("  XAML Headless Verification, Fault-Attribution & Performance Suite");
@@ -19,7 +37,7 @@ Console.WriteLine("=============================================================
 // -------------------------------------------------------------------------
 // PILLAR 1: Independent Renderer Conformance Suite (MAUI + WPF Primitives)
 // -------------------------------------------------------------------------
-Console.WriteLine("[1/3] Running Independent Renderer Conformance Suite (30 primitive & Win32 shim tests)...");
+Console.WriteLine("[1/5] Running Independent Renderer Conformance Suite (30 primitive & Win32 shim tests)...");
 var conformance = new List<ConformanceResult>();
 conformance.AddRange(MauiConformanceAndBenchmarks.RunConformanceSuite(tempDir));
 conformance.AddRange(WpfConformanceAndBenchmarks.RunConformanceSuite(tempDir));
@@ -35,7 +53,7 @@ Console.WriteLine($"  => Conformance Summary: {confPassed}/{conformance.Count} p
 // -------------------------------------------------------------------------
 // PILLAR 2: Automated Pixel-vs-Layout Fault Attribution (Real Scenes + Injection)
 // -------------------------------------------------------------------------
-Console.WriteLine("[2/3] Running Visual Diagnostics & Fault-Attribution Verification (9 Design Systems)...");
+Console.WriteLine("[2/5] Running Visual Diagnostics & Fault-Attribution Verification (9 Design Systems)...");
 var (mauiReports, injectionProofs) = MauiConformanceAndBenchmarks.RunDiagnosticsAndFaultInjection(outputDir, tempDir);
 var wpfReports = WpfConformanceAndBenchmarks.RunSceneDiagnostics(outputDir, tempDir);
 var allReports = mauiReports.Concat(wpfReports).ToList();
@@ -63,7 +81,7 @@ Console.WriteLine();
 // -------------------------------------------------------------------------
 // PILLAR 3: Performance Profiling & Benchmarks (Phase Breakdown + Allocations)
 // -------------------------------------------------------------------------
-Console.WriteLine("[3/3] Running Performance Profiler & Throughput Benchmarks...");
+Console.WriteLine("[3/5] Running Performance Profiler & Throughput Benchmarks...");
 var benchmarks = new List<BenchmarkResult>();
 benchmarks.AddRange(MauiConformanceAndBenchmarks.RunBenchmarks(tempDir));
 benchmarks.AddRange(WpfConformanceAndBenchmarks.RunBenchmarks(tempDir));
@@ -84,7 +102,7 @@ foreach (var b in benchmarks)
 // -------------------------------------------------------------------------
 // PILLAR 4: Causal Profiler & Compiled IL Opcode Hygiene Audit
 // -------------------------------------------------------------------------
-Console.WriteLine("\n[4/4] Running Causal Profiler (Virtual Speedup) & Compiled IL Hygiene Audit...");
+Console.WriteLine("\n[4/5] Running Causal Profiler (Virtual Speedup) & Compiled IL Hygiene Audit...");
 var mauiHotMethods = new HashSet<string>(StringComparer.Ordinal)
 {
     "PaintView", "DrawTextInRect", "DrawFormattedSpans", "ResolveUncached",
@@ -104,6 +122,24 @@ Console.WriteLine($"  Compiled IL Hot-Path Audit ({ilAudits.Count} methods, tota
 foreach (var a in ilAudits)
     Console.WriteLine($"      {a.MethodName,-44} IL={a.IlBytes,4}B  box={a.BoxCount,2}  newobj={a.NewObjCount,2}  callvirt={a.CallVirtCount,3}");
 
+// -------------------------------------------------------------------------
+// PILLAR 5: Reflection-Based Model-Based Testing ("Time to Test" across all 9 Libraries)
+// -------------------------------------------------------------------------
+Console.WriteLine("\n[5/5] Running Reflection-Based Model-Based Testing (Time to Test across 9 Libraries)...");
+var timeToTestReports = TimeToTestRunner.RunAllLibraries(tempDir, maxStatesPerComponent: 12);
+Console.WriteLine($"  {"Library",-24} {"Fw",-10} {"Disc",5} {"Built",5} {"Rend",5} {"Axes",5} {"States",7} {"Trans",6} {"Digests",7} {"Fail",5} {"Time to Test",13}");
+Console.WriteLine("  " + new string('-', 104));
+foreach (var r in timeToTestReports)
+{
+    string elapsed = r.TotalElapsedMs >= 1000 ? $"{r.TotalElapsedMs / 1000.0:F2}s" : $"{r.TotalElapsedMs:F0}ms";
+    Console.WriteLine($"  {r.LibraryName,-24} {r.Framework,-10} {r.DiscoveredComponents,5} {r.ConstructibleComponents,5} {r.RenderedComponents,5} {r.TotalAxes,5} {r.TotalStatesRendered,7} {r.TotalTransitionsExecuted,6} {r.DistinctVisualDigests,7} {r.FailedRenders,5} {elapsed,13}");
+}
+double totalMbtSec = timeToTestReports.Sum(r => r.TotalElapsedMs) / 1000.0;
+int totalMbtComponents = timeToTestReports.Sum(r => r.RenderedComponents);
+int totalMbtStates = timeToTestReports.Sum(r => r.TotalStatesRendered);
+int totalMbtTransitions = timeToTestReports.Sum(r => r.TotalTransitionsExecuted);
+Console.WriteLine($"  => Total across 9 libraries: {totalMbtComponents} components, {totalMbtStates} states rendered, {totalMbtTransitions} transitions in {totalMbtSec:F2}s");
+
 // Save structured JSON report
 var reportPayload = new
 {
@@ -113,7 +149,8 @@ var reportPayload = new
     FaultAttribution = new { RealScenes = allReports, FaultInjectionProofs = injectionProofs },
     Win32ShimTelemetry = new { TotalCalls = win32Telemetry.Values.Sum(), UniqueApis = win32Telemetry.Count, ByApi = win32Telemetry },
     Benchmarks = benchmarks,
-    IlAudit = new { HotMethods = ilAudits, TotalHotBoxes = hotBoxCount }
+    IlAudit = new { HotMethods = ilAudits, TotalHotBoxes = hotBoxCount },
+    TimeToTest = timeToTestReports
 };
 var jsonOpts = new JsonSerializerOptions
 {
@@ -128,6 +165,7 @@ Console.WriteLine($"\n[Verification] Full report written to {reportPath}");
 bool allOk = confPassed == conformance.Count
              && injectionProofs.All(p => p.Passed)
              && allReports.All(r => r.Passed)
-             && hotBoxCount == 0;
+             && hotBoxCount == 0
+             && timeToTestReports.All(r => r.RenderedComponents > 0);
 Console.WriteLine($"[Verification] Overall Verdict: {(allOk ? "ALL PASSED" : "FAILED — SEE FINDINGS ABOVE")}");
 return allOk ? 0 : 1;

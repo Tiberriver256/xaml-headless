@@ -50,10 +50,12 @@ flowchart TB
 
 | Project | Target | Role |
 | :--- | :---: | :--- |
-| `src/XamlHeadless.Core` | `net10.0` | Shared records and JSON serializer: `HeadlessRenderOptions`, `RenderArtifact`, `LayoutNode`, `RenderPhaseTimings`, `DiagnosticFinding`, `DiagnosticsReport`, `FaultAttribution`. |
+| `src/XamlHeadless.Core` | `net10.0` | Shared records, validation, `SnapshotLockfile`, and JSON serialization. |
+| `src/XamlHeadless.Diagnostics` | `net10.0` | `VisualDiagnosticsAnalyzer`, `CausalProfiler`, compiled-IL opcode auditor, and reflection-based model-based tester (`ComponentStateMachineBuilder`, `LibraryModelTestRunner`). |
 | `src/XamlHeadless.Wpf` | `net10.0` | `HeadlessWpfEngine`, `Win32HeadlessShim`, and C source `Native/win32_headless_shim.c` compiled into `libwin32headless.so`. |
 | `src/XamlHeadless.Maui` | `net10.0` | `HeadlessMauiEngine`, `HeadlessMauiContext`, `HeadlessViewHandler`, `HeadlessAnimationManager`, `MauiPlatformProfile`, `HeadlessFontRegistry`, `SkiaMauiPainter`. |
-| `src/XamlHeadless.Verification` | `net10.0` | `VisualDiagnosticsAnalyzer`, 30 conformance tests, 17-scene verification runner, 3 fault-injection proofs, and Release benchmarks. |
+| `src/XamlHeadless.Verification` | `net10.0` | 30 conformance tests, 17-scene verification runner, 3 fault-injection proofs, benchmarks, IL audit, and 9-library Time to test runner. |
+| `tests/XamlHeadless.Tests` | `net10.0` | xUnit property-based, differential, model-based, and Coverlet code-coverage test suite. |
 | `samples/WpfShowcase` | `net10.0` | Renders 5 unmodified WPF libraries (11 scenes). |
 | `samples/MauiShowcase` | `net10.0` | Renders 4 unmodified .NET MAUI libraries across 3 OS profiles (9 scenes). |
 

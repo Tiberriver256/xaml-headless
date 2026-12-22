@@ -22,6 +22,9 @@ public sealed class HeadlessPlatformNode
 
 internal sealed class HeadlessDispatcher : IDispatcher
 {
+    [ThreadStatic]
+    private static int _delayedDepth;
+
     public bool IsDispatchRequired => false;
 
     public bool Dispatch(Action action)
@@ -32,7 +35,11 @@ internal sealed class HeadlessDispatcher : IDispatcher
 
     public bool DispatchDelayed(TimeSpan delay, Action action)
     {
-        action();
+        if (_delayedDepth >= 4)
+            return false;
+        _delayedDepth++;
+        try { action(); }
+        finally { _delayedDepth--; }
         return true;
     }
 
@@ -40,11 +47,19 @@ internal sealed class HeadlessDispatcher : IDispatcher
 
     private sealed class HeadlessDispatcherTimer : IDispatcherTimer
     {
+        private bool _ticking;
         public TimeSpan Interval { get; set; }
         public bool IsRepeating { get; set; }
         public bool IsRunning { get; private set; }
         public event EventHandler? Tick;
-        public void Start() { IsRunning = true; Tick?.Invoke(this, EventArgs.Empty); }
+        public void Start()
+        {
+            IsRunning = true;
+            if (_ticking) return;
+            _ticking = true;
+            try { Tick?.Invoke(this, EventArgs.Empty); }
+            finally { _ticking = false; }
+        }
         public void Stop() => IsRunning = false;
     }
 }
@@ -61,7 +76,9 @@ internal sealed class HeadlessDispatcherProvider : IDispatcherProvider
 /// </summary>
 internal sealed class HeadlessAnimationManager : IAnimationManager
 {
+    private const int MaxTotalTicksPerContext = 600;
     private readonly List<Microsoft.Maui.Animations.Animation> _animations = [];
+    private bool _isStepping;
     public double SpeedModifier { get; set; } = 1.0;
     public bool AutoStartTicker { get; set; } = true;
     public ITicker Ticker { get; } = new HeadlessTicker();
@@ -70,9 +87,12 @@ internal sealed class HeadlessAnimationManager : IAnimationManager
 
     public void Add(Microsoft.Maui.Animations.Animation animation)
     {
+        if (TotalTicksExecuted >= MaxTotalTicksPerContext)
+            return;
         if (!_animations.Contains(animation))
             _animations.Add(animation);
-        StepVirtualTime(1500.0);
+        if (!_isStepping)
+            StepVirtualTime(1500.0);
     }
 
     public void Remove(Microsoft.Maui.Animations.Animation animation)
@@ -82,29 +102,40 @@ internal sealed class HeadlessAnimationManager : IAnimationManager
 
     public int StepVirtualTime(double totalMilliseconds = 1500.0, double dtMilliseconds = 16.6667)
     {
-        if (_animations.Count == 0)
+        if (_animations.Count == 0 || _isStepping || TotalTicksExecuted >= MaxTotalTicksPerContext)
             return 0;
 
+        _isStepping = true;
         int executed = 0;
-        int steps = Math.Max(1, (int)Math.Ceiling(totalMilliseconds / dtMilliseconds));
-        for (int s = 0; s < steps && _animations.Count > 0; s++)
+        try
         {
-            var snapshot = _animations.ToArray();
-            foreach (var anim in snapshot)
+            int steps = Math.Max(1, (int)Math.Ceiling(totalMilliseconds / dtMilliseconds));
+            for (int s = 0; s < steps && _animations.Count > 0 && TotalTicksExecuted < MaxTotalTicksPerContext; s++)
             {
-                if (anim.HasFinished)
+                var snapshot = _animations.ToArray();
+                foreach (var anim in snapshot)
                 {
-                    _animations.Remove(anim);
-                    continue;
+                    if (TotalTicksExecuted >= MaxTotalTicksPerContext)
+                        break;
+
+                    if (anim.HasFinished)
+                    {
+                        _animations.Remove(anim);
+                        continue;
+                    }
+
+                    anim.Tick(dtMilliseconds * SpeedModifier);
+                    executed++;
+                    TotalTicksExecuted++;
+
+                    if (anim.HasFinished)
+                        _animations.Remove(anim);
                 }
-
-                anim.Tick(dtMilliseconds * SpeedModifier);
-                executed++;
-                TotalTicksExecuted++;
-
-                if (anim.HasFinished)
-                    _animations.Remove(anim);
             }
+        }
+        finally
+        {
+            _isStepping = false;
         }
         return executed;
     }

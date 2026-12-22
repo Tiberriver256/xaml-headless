@@ -9,7 +9,7 @@
   <ProjectReference Include="path/to/src/XamlHeadless.Core/XamlHeadless.Core.csproj" />
   <ProjectReference Include="path/to/src/XamlHeadless.Wpf/XamlHeadless.Wpf.csproj" />
   <ProjectReference Include="path/to/src/XamlHeadless.Maui/XamlHeadless.Maui.csproj" />
-  <ProjectReference Include="path/to/src/XamlHeadless.Verification/XamlHeadless.Verification.csproj" />
+  <ProjectReference Include="path/to/src/XamlHeadless.Diagnostics/XamlHeadless.Diagnostics.csproj" />
 </ItemGroup>
 ```
 
