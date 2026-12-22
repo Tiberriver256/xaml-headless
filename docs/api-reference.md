@@ -1,8 +1,6 @@
-# Public API Reference
+# Public API reference
 
-Quick reference for every public type and method across `XamlHeadless.Core`, `XamlHeadless.Wpf`, `XamlHeadless.Maui`, and `XamlHeadless.Verification`.
-
----
+Public types and method signatures across `XamlHeadless.Core`, `XamlHeadless.Wpf`, `XamlHeadless.Maui`, and `XamlHeadless.Verification`.
 
 ## `XamlHeadless.Core`
 
@@ -24,11 +22,11 @@ public sealed record HeadlessRenderOptions(
 );
 ```
 
-- **`PlatformProfileKind`:** `WpfWindows` | `MauiWindows` | `MauiAndroid` | `MauiIos`
-- **`TargetTheme`:** `Light` | `Dark`
-- **`WritePng` / `WriteLayoutJson`:** Set both to `false` for **CI Hash Mode** (in-memory `PixelSha256` + `LayoutNode` tree with zero disk I/O).
+- `PlatformProfileKind`: `WpfWindows`, `MauiWindows`, `MauiAndroid`, `MauiIos`.
+- `TargetTheme`: `Light`, `Dark`.
+- Set `WritePng: false` and `WriteLayoutJson: false` for CI hash mode (in-memory `PixelSha256` and `LayoutNode` with zero disk writes).
 
-### `RenderArtifact` & `RenderPhaseTimings`
+### `RenderArtifact` and `RenderPhaseTimings`
 
 ```csharp
 public sealed record RenderArtifact(
@@ -60,64 +58,59 @@ public sealed record RenderPhaseTimings(
 );
 ```
 
-### `LayoutNode` & `ArtifactSerializer`
+### `LayoutNode` and `ArtifactSerializer`
 
-- `LayoutNode` captures arranged geometry (`X`, `Y`, `Width`, `Height`), transforms (`TranslationX`, `TranslationY`, `Scale`), visibility (`IsVisible`, `Opacity`), classification (`IsLeaf`, `PainterCategory`), typography (`Text`, `FontFamily`, `FontSize`), styling (`Background`, `Foreground`, `BorderBrush`, `CornerRadius`), and recursive `Children`.
-- `ArtifactSerializer.WriteLayoutJson(path, root)`
-- `ArtifactSerializer.WriteDiagnosticsJson(path, report)`
-- `ArtifactSerializer.WriteManifest(path, artifacts)`
-- `ArtifactSerializer.CountNodes(node)`
+`LayoutNode` stores `Type`, `Name`, `X`, `Y`, `Width`, `Height`, `TranslationX`, `TranslationY`, `Scale`, `Opacity`, `IsVisible`, `IsLeaf`, `PainterCategory`, `Text`, `Background`, `Foreground`, `BorderBrush`, `CornerRadius`, `FontFamily`, `FontSize`, and `Children`.
 
----
+- `ArtifactSerializer.WriteLayoutJson(string path, LayoutNode root)`
+- `ArtifactSerializer.WriteDiagnosticsJson(string path, DiagnosticsReport report)`
+- `ArtifactSerializer.WriteManifest(string path, IReadOnlyList<RenderArtifact> artifacts)`
+- `ArtifactSerializer.CountNodes(LayoutNode node)`
 
 ## `XamlHeadless.Wpf`
 
 ### `HeadlessWpfEngine : IDisposable`
 
-| Member | Description |
+| Member | Behavior |
 | :--- | :--- |
 | `new HeadlessWpfEngine()` | Installs `Win32HeadlessShim`, initializes `WPF-NT` `HeadlessPlatform`, and ensures `Application.Current`. |
-| `EnsurePlatformInitialized()` | Thread-safe idempotent initialization of `WpfNt.Platform.Headless.HeadlessPlatform`. |
+| `EnsurePlatformInitialized()` | Thread-safe idempotent setup of `WpfNt.Platform.Headless.HeadlessPlatform`. |
 | `EnsureApplication()` | Returns or creates `Application.Current` with `ShutdownMode.OnExplicitShutdown`. |
-| `LoadResourceDictionaries(IEnumerable<ResourceDictionary>)` | Replaces `Application.Current.Resources.MergedDictionaries` with the provided dictionaries. |
-| `ParseXaml(string xaml, Uri? baseUri = null)` | Parses WPF XAML into live objects using `XamlReader` (supporting optional `ParserContext.BaseUri`). |
-| `RenderElementWithTree(designSystem, sceneName, FrameworkElement, options, outputDir, bool reuseHostWindow = true)` | Renders any `FrameworkElement` inside a warm reusable (or ephemeral) `Window`, compositing open `Popup` overlays and returning `(RenderArtifact, LayoutNode)`. |
-| `RenderElement(...)` | Convenience overload returning only `RenderArtifact`. |
-| `RenderWindowWithTree(designSystem, sceneName, Window, options, outputDir)` | Renders a custom `Window` subclass (e.g. `FluentWindow`, `MetroWindow`), firing `SourceInitialized`/`Loaded` through `Win32HeadlessShim`, compositing live DWM Mica/Acrylic backdrops and open `Popup`s. |
+| `LoadResourceDictionaries(IEnumerable<ResourceDictionary>)` | Replaces `Application.Current.Resources.MergedDictionaries`. |
+| `ParseXaml(string xaml, Uri? baseUri = null)` | Parses WPF XAML via `XamlReader` with an optional `ParserContext.BaseUri`. |
+| `RenderElementWithTree(designSystem, sceneName, FrameworkElement, options, outputDir, bool reuseHostWindow = true)` | Renders a `FrameworkElement` inside a warm reusable or ephemeral `Window`, composites open `Popup` overlays, and returns `(RenderArtifact, LayoutNode)`. |
+| `RenderElement(...)` | Convenience overload returning `RenderArtifact`. |
+| `RenderWindowWithTree(designSystem, sceneName, Window, options, outputDir)` | Renders a custom `Window` subclass (`FluentWindow`, `MetroWindow`), firing `SourceInitialized` and `Loaded` through `Win32HeadlessShim` and compositing DWM backdrops and open `Popup` overlays. |
 
-### `Win32HeadlessShim` & `Win32HeadlessState`
+### `Win32HeadlessShim` and `Win32HeadlessState`
 
-| Member | Description |
+| Member | Behavior |
 | :--- | :--- |
-| `Win32HeadlessShim.IsInstalled` | `true` once `libwin32headless.so` is loaded and the global `DllImportResolver` is active on Linux. |
-| `Win32HeadlessShim.Install()` | Loads `libwin32headless.so`, hooks all loaded third-party assemblies, and subscribes to `AppDomain.CurrentDomain.AssemblyLoad`. |
-| `Win32HeadlessShim.Configure(width, height, dpiScale, isDark, accentArgb = 0xFF0078D4)` | Updates virtual monitor geometry, DPI (`96 * dpiScale`), dark mode, and accent color in native state. |
-| `Win32HeadlessShim.GetState()` | Returns a `Win32HeadlessState` snapshot (`DwmBackdropType`, `DwmDarkMode`, `DwmCornerPreference`, `FrameMargin*`, `PreferredAppMode`, `TotalCalls`). |
-| `Win32HeadlessShim.GetTelemetry()` | Returns `Dictionary<string, int>` mapping `"dll!FunctionName"` → live call count. |
-| `Win32HeadlessShim.ResetTelemetry()` | Clears accumulated P/Invoke call counters. |
-
----
+| `Win32HeadlessShim.IsInstalled` | `true` once `libwin32headless.so` is loaded and the global `DllImportResolver` is registered on Linux. |
+| `Win32HeadlessShim.Install()` | Loads `libwin32headless.so`, hooks loaded third-party assemblies, and subscribes to `AppDomain.CurrentDomain.AssemblyLoad`. |
+| `Win32HeadlessShim.Configure(width, height, dpiScale, isDark, accentArgb = 0xFF0078D4)` | Updates virtual monitor dimensions, DPI (`96 * dpiScale`), theme, and accent color in native state. |
+| `Win32HeadlessShim.GetState()` | Returns `Win32HeadlessState` (`DwmBackdropType`, `DwmDarkMode`, `DwmCornerPreference`, `FrameMargin*`, `PreferredAppMode`, `TotalCalls`). |
+| `Win32HeadlessShim.GetTelemetry()` | Returns `Dictionary<string, int>` mapping `"dll!FunctionName"` to call count. |
+| `Win32HeadlessShim.ResetTelemetry()` | Clears accumulated P/Invoke call counts. |
 
 ## `XamlHeadless.Maui`
 
 ### `HeadlessMauiEngine : IDisposable`
 
-| Member | Description |
+| Member | Behavior |
 | :--- | :--- |
-| `Fonts` | The engine's thread-safe `HeadlessFontRegistry` (supports `RegisterDirectory`, `RegisterFontFile`, `RegisterFontStream`, and automatic embedded NuGet `.ttf`/`.otf` discovery). |
-| `ConfigureEnvironment(options, IEnumerable<ResourceDictionary>? dictionaries = null)` | Configures `DeviceInfo.Current`, `DeviceDisplay.Current`, `Application.Current.UserAppTheme`, font directory, and merged resource dictionaries for the target OS profile. |
-| `LoadResourceDictionaries(IEnumerable<ResourceDictionary>)` | Appends resource dictionaries to `Application.Current.Resources.MergedDictionaries`. |
-| `LoadXaml<T>(string xaml)` | Hydrates a `BindableObject` via `Microsoft.Maui.Controls.Xaml.Extensions.LoadFromXaml`. |
-| `HeadlessMauiEngine.GoToVisualState(VisualElement, string stateName)` | Transitions any control into a `VisualStateManager` state (`"PointerOver"`, `"Pressed"`, `"Focused"`, `"Disabled"`, etc.) prior to rendering. |
-| `RenderViewWithTree(designSystem, sceneName, View, options, outputDir)` | Runs layout, animation/async settle, pooled `SKSurface` painting (`SkiaMauiPainter`), and returns `(RenderArtifact, LayoutNode)`. |
-| `RenderView(...)` | Convenience overload returning only `RenderArtifact`. |
+| `Fonts` | Thread-safe `HeadlessFontRegistry` (`RegisterDirectory`, `RegisterFontFile`, `RegisterFontStream`, and embedded `.ttf` / `.otf` discovery). |
+| `ConfigureEnvironment(options, IEnumerable<ResourceDictionary>? dictionaries = null)` | Configures `DeviceInfo.Current`, `DeviceDisplay.Current`, `Application.Current.UserAppTheme`, `FontDirectory`, and merged dictionaries. |
+| `LoadResourceDictionaries(IEnumerable<ResourceDictionary>)` | Appends dictionaries to `Application.Current.Resources.MergedDictionaries`. |
+| `LoadXaml<T>(string xaml)` | Loads XAML into a `BindableObject` via `LoadFromXaml`. |
+| `HeadlessMauiEngine.GoToVisualState(VisualElement, string stateName)` | Applies a `VisualStateManager` state (`"PointerOver"`, `"Pressed"`, `"Focused"`, `"Disabled"`) before capture. |
+| `RenderViewWithTree(designSystem, sceneName, View, options, outputDir)` | Runs layout, animation settle, and pooled `SKSurface` painting via `SkiaMauiPainter`, returning `(RenderArtifact, LayoutNode)`. |
+| `RenderView(...)` | Convenience overload returning `RenderArtifact`. |
 
 ### `MauiPlatformProfile`
 
-- Built-in calibrated profiles: `MauiPlatformProfile.Windows`, `MauiPlatformProfile.Android`, `MauiPlatformProfile.Ios`
-- Lookup helper: `MauiPlatformProfile.FromKind(PlatformProfileKind)`
-
----
+- Built-in profiles: `MauiPlatformProfile.Windows`, `MauiPlatformProfile.Android`, `MauiPlatformProfile.Ios`.
+- Lookup: `MauiPlatformProfile.FromKind(PlatformProfileKind)`.
 
 ## `XamlHeadless.Verification`
 
@@ -133,4 +126,4 @@ DiagnosticsReport report = VisualDiagnosticsAnalyzer.Analyze(
     double dpiScale);
 ```
 
-Returns a `DiagnosticsReport` (`TotalNodes`, `LeafNodes`, `SupportedLeafNodes`, `EngineCoveragePercent`, `ErrorCount`, `WarningCount`, `Passed`, `Findings`). See [Fault Attribution & Verification](fault-attribution.md) for every diagnostic code (`RND000`, `RND001`, `RND002`, `ASY001`, `DS001`, `DS003`).
+Returns `DiagnosticsReport` (`TotalNodes`, `LeafNodes`, `SupportedLeafNodes`, `EngineCoveragePercent`, `ErrorCount`, `WarningCount`, `Passed`, `Findings`). See [Fault attribution](fault-attribution.md) for all diagnostic codes.

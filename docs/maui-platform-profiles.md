@@ -1,38 +1,33 @@
-# .NET MAUI Platform Profiles (Windows, Android, iOS)
+# .NET MAUI platform profiles
 
-One of the trickiest realities of .NET MAUI is that **the exact same XAML tree lays out and renders differently on Windows (WinUI 3), Android (Material 3), and iOS (UIKit)**—intrinsic button heights, default corner radii, switch dimensions, text entry chrome, shadow clipping rules, density scales, and `OnPlatform` branches all diverge across OS targets.
+The same .NET MAUI XAML tree lays out and paints differently on Windows (WinUI 3), Android (Material 3), and iOS (UIKit). Intrinsic button heights, default corner radii, switch sizes, text entry chrome, shadow clipping, display density, and `OnPlatform` branches all vary by OS.
 
-`XamlHeadless.Maui` models these differences explicitly via `MauiPlatformProfile` (`src/XamlHeadless.Maui/PlatformProfile.cs`), allowing you to render and regression-test **all three platforms simultaneously from a single Linux container**.
+`MauiPlatformProfile` (`src/XamlHeadless.Maui/PlatformProfile.cs`) encodes those differences as data so one Linux runner can test all three platforms.
 
----
+## Same XAML across 3 OS profiles
 
-## Same XAML Tree → 3 OS Profiles
-
-Below is the **exact same XAML component gallery** rendered headlessly under `MauiWindows`, `MauiAndroid`, and `MauiIos`:
-
-| Windows (`WinUI 3`) | Android (`Material 3`) | iOS (`UIKit / Cupertino`) |
+| Windows (WinUI 3) | Android (Material 3) | iOS (UIKit) |
 | :---: | :---: | :---: |
-| ![Windows Profile](images/maui_gallery_expanded_components_windows_light.png) | ![Android Profile](images/maui_gallery_expanded_components_android_light.png) | ![iOS Profile](images/maui_gallery_expanded_components_ios_light.png) |
+| ![Windows profile](images/maui_gallery_expanded_components_windows_light.png) | ![Android profile](images/maui_gallery_expanded_components_android_light.png) | ![iOS profile](images/maui_gallery_expanded_components_ios_light.png) |
 
-Notice the genuine platform differences visible across the three renders:
-- **Buttons:** crisp 4px corners & 34px height on Windows, pill-shaped 20px corners & 44px height with elevation shadow on Android, 10px corners & 40px height on iOS.
-- **Switches:** compact 40×20 WinUI pill on Windows, 52×32 Material 3 switch on Android, fixed 51×31 UIKit green/accent toggle on iOS.
-- **CheckBoxes:** rounded square (3px radius) on Windows/Android vs. circular 11px-radius selection chrome on iOS.
-- **Entries:** full outlined box on Windows/iOS vs. Material bottom-underline style on Android.
-- **Surfaces & Accents:** WinUI `#0078D4` / `#F3F3F3`, Material 3 `#6750A4` / `#FEF7FF`, iOS `#007AFF` / `#F2F2F7`.
+Visible differences produced by the profiles:
 
----
+- Buttons use 4 px radius and 34 px min height on Windows, 20 px radius and 44 px min height with shadow on Android, and 10 px radius and 40 px min height on iOS.
+- Switches measure 40x20 on Windows, 52x32 on Android, and fixed 51x31 on iOS.
+- CheckBoxes use a 3 px rounded square on Windows and Android and an 11 px circle on iOS.
+- Entries draw a full outline on Windows and iOS and a bottom underline on Android.
+- Default accents and light backgrounds match each OS (`#0078D4` / `#F3F3F3`, `#6750A4` / `#FEF7FF`, `#007AFF` / `#F2F2F7`).
 
-## Calibrated Profile Metrics Matrix
+## Calibrated metric table
 
-Every metric below is defined in `MauiPlatformProfile` and directly governs both **layout measurement** (`HeadlessViewHandler.GetDesiredSize`) and **Skia painting** (`SkiaMauiPainter`):
+Both `HeadlessViewHandler.GetDesiredSize` and `SkiaMauiPainter` read directly from `MauiPlatformProfile`:
 
-| Property | `MauiPlatformProfile.Windows` | `MauiPlatformProfile.Android` | `MauiPlatformProfile.Ios` |
+| Property | `Windows` | `Android` | `Ios` |
 | :--- | :---: | :---: | :---: |
 | `PlatformProfileKind` | `MauiWindows` | `MauiAndroid` | `MauiIos` |
 | `DevicePlatform` | `DevicePlatform.WinUI` | `DevicePlatform.Android` | `DevicePlatform.iOS` |
 | `DeviceIdiom` | `DeviceIdiom.Desktop` | `DeviceIdiom.Phone` | `DeviceIdiom.Phone` |
-| Virtual OS Version | `10.0.22621` | `15.0` | `18.0` |
+| Virtual OS version | `10.0.22621` | `15.0` | `18.0` |
 | `DefaultDpiScale` | `1.5` | `2.0` | `2.0` |
 | `DefaultFontFamily` | `Liberation Sans` | `DejaVu Sans` | `Liberation Sans` |
 | `ButtonMinHeight` / `MinWidth` | `34` / `64` | `44` / `64` | `40` / `56` |
@@ -43,30 +38,25 @@ Every metric below is defined in `MauiPlatformProfile` and directly governs both
 | `EntryMinHeight` | `34` | `44` | `38` |
 | `EntryDefaultCornerRadius` | `4` | `4` | `8` |
 | `EntryUsesBottomUnderlineOnly` | `false` | `true` | `false` |
-| `SwitchWidth × SwitchHeight` | `40 × 20` | `52 × 32` | `51 × 31` (`FixedSize: true`) |
+| `SwitchWidth x SwitchHeight` | `40 x 20` | `52 x 32` | `51 x 31` (`SwitchHasFixedSize: true`) |
 | `CheckBoxSize` / `CornerRadius` | `20` / `3` | `22` / `3` | `22` / `11` |
-| `ClipsShadowWhenRoundedWithoutWrapper` | `false` | `false` | `true` *(UIKit `CALayer.MasksToBounds`)* |
+| `ClipsShadowWhenRoundedWithoutWrapper` | `false` | `false` | `true` |
 | `DefaultAccentHex` | `#0078D4` | `#6750A4` | `#007AFF` |
 | `DefaultSurfaceLightHex` | `#F3F3F3` | `#FEF7FF` | `#F2F2F7` |
 | `DefaultSurfaceDarkHex` | `#202020` | `#141218` | `#000000` |
 
-> [!NOTE]
-> `ClipsShadowWhenRoundedWithoutWrapper` on iOS models the classic UIKit `CALayer.MasksToBounds` quirk where setting both a rounded clip and a drop shadow on the same view clips the outer shadow—helping your design system catch iOS-specific clipping regressions before shipping to a Mac!
+`ClipsShadowWhenRoundedWithoutWrapper` reproduces UIKit's `CALayer.MasksToBounds` behavior where combining a rounded clip and a drop shadow on one view clips the outer shadow.
 
----
+## Runtime environment injection
 
-## Runtime Environment Injection (`OnPlatform`, `AppThemeBinding`, `VSM`)
+Calling `engine.ConfigureEnvironment(options, dictionaries)` configures four MAUI hooks:
 
-When you call `engine.ConfigureEnvironment(options, dictionaries)`:
+1. `DeviceInfo.Current` uses `HeadlessDeviceInfo(profile.DevicePlatform)` so XAML `<OnPlatform>` and C# `DeviceInfo.Platform` execute the matching OS branch.
+2. `DeviceDisplay.Current` uses `HeadlessDeviceDisplay(options.Width, options.Height, options.DpiScale)` for `MainDisplayInfo`.
+3. `Application.Current.UserAppTheme` sets `AppTheme.Light` or `AppTheme.Dark` for `{AppThemeBinding}`.
+4. `HeadlessMauiEngine.GoToVisualState(element, stateName)` transitions any view into `"PointerOver"`, `"Pressed"`, `"Focused"`, or `"Disabled"` before capture.
 
-1. **`DeviceInfo.Current`** is switched to `HeadlessDeviceInfo(profile.DevicePlatform)`, so `<OnPlatform x:TypeArguments="...">` in XAML and `DeviceInfo.Platform` checks in C# execute the real Windows, Android, or iOS branch.
-2. **`DeviceDisplay.Current`** is switched to `HeadlessDeviceDisplay(options.Width, options.Height, options.DpiScale)`, exposing realistic physical dimensions and density (`MainDisplayInfo`).
-3. **`Application.Current.UserAppTheme`** is set to `AppTheme.Light` or `AppTheme.Dark`, triggering `{AppThemeBinding Light=..., Dark=...}` dynamically across the entire visual tree.
-4. **`VisualStateManager` States:** Call `HeadlessMauiEngine.GoToVisualState(element, "PointerOver")` (or `"Pressed"`, `"Focused"`, `"Disabled"`) before rendering to snapshot interactive states deterministically.
-
----
-
-## Rendering a 6-Cell Platform × Theme Matrix
+## Rendering a 6-cell platform and theme matrix
 
 ```csharp
 using XamlHeadless.Core;
@@ -101,14 +91,12 @@ foreach (var theme in new[] { TargetTheme.Light, TargetTheme.Dark })
         options: options,
         outputDirectory: "output");
 
-    Console.WriteLine($"{profile,-12} {theme,-5} -> {artifact.PixelSha256![..12]} ({artifact.RenderTimeMs} ms)");
+    Console.WriteLine($"{profile,-12} {theme,-5} {artifact.PixelSha256![..12]} ({artifact.RenderTimeMs} ms)");
 }
 ```
 
----
+## Fonts and custom drawing
 
-## Fonts, `FontImageSource`, `IDrawable`, and `SKCanvasView`
-
-- **Bundled Fonts:** Pass `FontDirectory: "/path/to/fonts"` in `HeadlessRenderOptions` or call `engine.Fonts.RegisterFontFile(...)` / `RegisterFontStream(...)`.
-- **NuGet Embedded Icon Fonts:** `HeadlessFontRegistry` automatically discovers `.ttf` and `.otf` manifest resources inside loaded assemblies (e.g., `UraniumUI.Icons.MaterialSymbols`) and resolves `FontImageSource` glyphs cleanly on Linux.
-- **Custom Vector Controls:** Any control built on MAUI `GraphicsView` (`IDrawable`, such as AlohaKit and Syncfusion Toolkit controls) or `SkiaSharp.Views.Maui.Controls.SKCanvasView` runs its genuine drawing implementation onto the scene canvas.
+- Pass `FontDirectory` in `HeadlessRenderOptions` or call `engine.Fonts.RegisterFontFile` / `RegisterFontStream` for brand fonts.
+- `HeadlessFontRegistry` scans loaded NuGet assemblies for embedded `.ttf` and `.otf` resources (such as `UraniumUI.Icons.MaterialSymbols`) and resolves `FontImageSource` glyphs.
+- `GraphicsView` (`IDrawable`) and `SKCanvasView` run their real drawing callbacks on the target SkiaSharp canvas.

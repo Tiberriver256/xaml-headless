@@ -1,85 +1,68 @@
-# Fault Attribution, Visual Diagnostics & Verification
+# Fault attribution and verification
 
-When a headless UI render looks broken, the hardest question in visual testing is **blame**:
+When a headless render looks broken, teams need to know whether the fault sits in the design system, in an async animation lifecycle, or in the renderer.
 
-> *"Is this a bug in my design system / Figma-to-XAML compiler, an async animation settle quirk, or a bug in the headless renderer itself?"*
+`src/XamlHeadless.Verification` separates those causes using three layers:
 
-`xaml-headless` eliminates guesswork with a **3-layer verification architecture** in `src/XamlHeadless.Verification`:
-1. **30-Test Synthetic Conformance Suite** (`18 MAUI + 12 WPF`, including 5× bit-exact SHA-256 determinism).
-2. **Pixel-vs-Layout Fault Attribution (`VisualDiagnosticsAnalyzer`)** across every rendered scene.
-3. **3 Controlled Fault-Injection Proofs** proving the analyzer catches and classifies every fault category reliably.
+1. A 30-test synthetic conformance suite (18 MAUI and 12 WPF, including 5 consecutive bit-exact SHA-256 runs).
+2. `VisualDiagnosticsAnalyzer`, which compares arranged `LayoutNode` geometry against the rendered PNG pixels.
+3. Three controlled fault-injection proofs verifying each failure bucket fires on demand.
 
----
+## Analyzer decision flow
 
-## How `VisualDiagnosticsAnalyzer` Classifies Faults
-
-For every rendered scene, `VisualDiagnosticsAnalyzer.Analyze(...)` walks the arranged `LayoutNode` visual tree while sampling the actual rendered PNG pixels inside every leaf control's transformed bounding box:
+`VisualDiagnosticsAnalyzer.Analyze(...)` walks every visible leaf node while sampling the decoded PNG inside each transformed bounding box:
 
 ```mermaid
 flowchart TD
-    IN["Inputs: LayoutNode Tree + Rendered PNG + dpiScale"] --> DEC{"PNG Decodes<br/>Cleanly?"}
-    DEC -- No --> RND000["RND000 (Error)<br/>Attribution: RendererBug"]
-    DEC -- Yes --> WALK["Walk Visible Leaf Nodes<br/>(Accumulate Opacity, TranslationX/Y, Scale)"]
+    IN["Inputs: LayoutNode Tree, PNG, dpiScale"] --> DEC{"PNG Decodes?"}
+    DEC -- No --> RND000["RND000 (Error)<br/>RendererBug"]
+    DEC -- Yes --> WALK["Walk Visible Leaf Nodes<br/>(Accumulate Opacity, Translation, Scale)"]
 
     WALK --> SUP{"PainterCategory !=<br/>GenericFallback?"}
-    SUP -- No --> RND002["RND002 (Warning)<br/>Attribution: RendererBug<br/>Unsupported control fallback"]
-    SUP -- Yes --> OPAC{"Effective Opacity <= 0.01<br/>& Non-Dormant Layer?"}
+    SUP -- No --> RND002["RND002 (Warning)<br/>RendererBug"]
+    SUP -- Yes --> OPAC{"Opacity <= 0.01<br/>and Non-Dormant?"}
 
-    OPAC -- Yes --> ASY001["ASY001 (Error)<br/>Attribution: AsyncOrPlatformQuirk<br/>Stuck animation / FadeTo"]
-    OPAC -- No --> ZERO{"Text Present &<br/>Width <= 0 or Height <= 0?"}
+    OPAC -- Yes --> ASY001["ASY001 (Error)<br/>AsyncOrPlatformQuirk"]
+    OPAC -- No --> ZERO{"Text Present and<br/>Width <= 0 or Height <= 0?"}
 
-    ZERO -- Yes --> DS001["DS001 (Error)<br/>Attribution: DesignSystemOrXamlBug<br/>Layout collapse to 0×0"]
-    ZERO -- No --> PIX{"Contrasting Pixel<br/>Ratio < 0.2%?"}
+    ZERO -- Yes --> DS001["DS001 (Error)<br/>DesignSystemOrXamlBug"]
+    ZERO -- No --> PIX{"Contrasting Pixels<br/>< 0.2%?"}
 
-    PIX -- Yes --> RND001["RND001 (Error)<br/>Attribution: RendererBug<br/>Empty paint in supported rect"]
-    PIX -- No --> OVL{"Pairwise Sibling Text<br/>Intersection > 30%?"}
+    PIX -- Yes --> RND001["RND001 (Error)<br/>RendererBug"]
+    PIX -- No --> OVL{"Sibling Text Overlap<br/>> 30%?"}
 
-    OVL -- Yes --> DS003["DS003 (Error)<br/>Attribution: DesignSystemOrXamlBug<br/>Text / floating-label overlap"]
-    OVL -- No --> PASS["PASS — Clean Leaf"]
+    OVL -- Yes --> DS003["DS003 (Error)<br/>DesignSystemOrXamlBug"]
+    OVL -- No --> PASS["PASS"]
 ```
 
----
+## Diagnostic codes
 
-## Diagnostic Code Reference
+Every finding carries a `XamlHeadless.Core.FaultAttribution` value (`RendererBug`, `DesignSystemOrXamlBug`, `AsyncOrPlatformQuirk`, or `Warning`):
 
-All codes map to `XamlHeadless.Core.FaultAttribution` (`RendererBug`, `DesignSystemOrXamlBug`, `AsyncOrPlatformQuirk`, `Warning`):
-
-| Code | Severity | `FaultAttribution` | Exact Trigger Condition | Typical Root Cause & Fix |
+| Code | Severity | Attribution | Trigger condition | Typical fix |
 | :--- | :---: | :--- | :--- | :--- |
-| **`RND000`** | Error | `RendererBug` | Rendered PNG fails to decode via `SKBitmap.Decode`. | Corrupt/empty encode stream or missing output directory. |
-| **`RND001`** | Error | `RendererBug` | A supported, visible, opaque leaf control (`>= 4×4` px) expecting pixels paints `< 0.2%` contrasting pixels vs. both local corner and canvas background. | Missing painter branch, transparent foreground matching background, or broken `IDrawable` / `SKCanvasView` invocation. |
-| **`RND002`** | Warning | `RendererBug` | Visible leaf control fell back to `PainterCategory == "GenericFallback"`. | Custom control type without a dedicated headless painter or `IDrawable` implementation. |
-| **`ASY001`** | Error | `AsyncOrPlatformQuirk` | Visible leaf with `Width > 0 && Height > 0` has effective `Opacity <= 0.01` in the final frame (excluding intentional dormant WPF template layers). | Control initialized at `Opacity = 0` waiting on `Loaded`, `Task.Delay`, or `FadeTo` — increase `VirtualAnimationFrames` or `SettleDelayMs`. |
-| **`DS001`** | Error | `DesignSystemOrXamlBug` | Visible text-bearing leaf collapsed to `Width <= 0` or `Height <= 0`. | `NaN` padding/font defaults, unconstrained parent container, or broken XAML template binding. |
-| **`DS003`** | Error | `DesignSystemOrXamlBug` | Two non-ancestor text boxes overlap by `> 30%` of the smaller box's area (after applying `TranslationX/Y`, `Scale`, and inner-line inset for `Entry`/`TextBox`). | Floating label collision, negative margins, or broken layout spacing in the design system. |
+| `RND000` | Error | `RendererBug` | `SKBitmap.Decode` fails to read the PNG. | Check output directory and PNG encoder stream. |
+| `RND001` | Error | `RendererBug` | Supported, visible leaf (`>= 4x4` px) paints under 0.2% contrasting pixels vs corner and canvas background. | Fix painter branch, transparent brushes, or `IDrawable` / `SKCanvasView` call. |
+| `RND002` | Warning | `RendererBug` | Visible leaf fell back to `GenericFallback`. | Add a painter or `IDrawable` implementation for the control. |
+| `ASY001` | Error | `AsyncOrPlatformQuirk` | Non-dormant visible leaf with positive size has effective opacity `<= 0.01`. | Raise `VirtualAnimationFrames` or `SettleDelayMs` for `Loaded` / `FadeTo` controls. |
+| `DS001` | Error | `DesignSystemOrXamlBug` | Visible text leaf collapsed to `Width <= 0` or `Height <= 0`. | Fix `NaN` padding/font defaults, unconstrained parents, or broken templates. |
+| `DS003` | Error | `DesignSystemOrXamlBug` | Two non-ancestor text boxes overlap by more than 30% of the smaller box area. | Fix floating label animation settle time or layout spacing. |
 
-### Dormant WPF `ControlTemplate` State-Layer Filtering
+`VisualDiagnosticsAnalyzer.IsDormantWpfTemplateStateLayer` skips WPF `ControlTemplate` layers that remain at opacity `0` until interaction (`Ripple`, `ClickEllipse`, `MouseOver`, `Focus`, `DisabledVisual`, `OffContent`). This prevents false `ASY001` errors on unmodified WPF themes.
 
-Real WPF `ControlTemplate`s (such as MaterialDesignInXAML's `Ripple` / `ClickEllipse` or Fluent/ModernWpf `MouseOver` / `Focus` / `DisabledVisual` / `OffContent` overlays) intentionally keep dormant visual-state overlays at `Opacity = 0` until interaction occurs. `VisualDiagnosticsAnalyzer.IsDormantWpfTemplateStateLayer` filters these known template-state layers so `ASY001` fires **only** on genuinely stuck content—achieving **zero false positives** across all 17 real design-system scenes.
+## Measured verification results
 
----
+Run the suite with:
 
-## Verified Scorecard (100% Pass)
+```bash
+dotnet run --project src/XamlHeadless.Verification/XamlHeadless.Verification.csproj -c Release --no-build
+```
 
-Running `dotnet run --project src/XamlHeadless.Verification/XamlHeadless.Verification.csproj -c Release` executes the full verification suite:
+- **Synthetic conformance.** 30 of 30 pass (18 MAUI and 12 WPF). Covers geometry, clipping, `ZIndex`, `ScrollView` offsets, `TextTransform`, `LineBreakMode`, `AppThemeBinding`, `VisualStateManager`, `IDrawable`, `SKCanvasView`, `FontImageSource`, `FluentWindow` Mica DWM interception, open `Popup` compositing, and 5x bit-exact SHA-256 determinism.
+- **Real design systems.** 17 of 17 scenes across 9 unmodified libraries pass with 100.0% engine coverage, 1,743 visual nodes, 717 leaves, 0 errors, and 0 warnings.
+- **Fault-injection proofs.** 3 of 3 pass. Intentional text overlap triggers `DS003`, intentional opacity `0` triggers `ASY001`, and an unhandled fallback control triggers `RND002`.
 
-### 1. Synthetic Conformance Suite: `30 / 30 PASS (100.0%)`
-- **18 .NET MAUI Conformance Tests:** Geometry/clipping, `ZIndex` draw ordering, `ScrollView` clipping & scroll offsets, `TextTransform`, `LineBreakMode`, `AppThemeBinding` (Light/Dark), `VisualStateManager` transitions, `GraphicsView` (`IDrawable`), `SKCanvasView`, embedded `FontImageSource`, Windows/Android/iOS metric differentiation, and **5× bit-exact SHA-256 determinism**.
-- **12 WPF Conformance Tests:** Vector geometry & brushes, `ControlTemplate` & property triggers, `DataGrid` & `TabControl` layout, `FluentWindow` DWM Mica backdrop interception, open `Popup` overlay compositing, live Win32 P/Invoke shim verification, and **5× bit-exact SHA-256 determinism**.
-
-### 2. Real Design-System Visual Diagnostics: `17 / 17 PASS`
-- **9 Unmodified Libraries:** WPF-UI `4.3.0`, MaterialDesignInXAML `5.4.0`, MahApps.Metro `3.0.0`, HandyControl `3.5.1`, ModernWpfUI `0.9.6`, UraniumUI.Material `3.0.0`, AlohaKit `1.0.100`, Syncfusion.Maui.Toolkit `1.0.13`, CommunityToolkit.Maui `14.2.2` (+ `SkiaSharp.Views.Maui.Controls`).
-- **Totals Audited:** `1,743` visual-tree nodes · `717` leaf controls · **`100.0%` engine coverage** · `0` errors · `0` warnings.
-
-### 3. Controlled Fault-Injection Proofs: `3 / 3 PASS`
-To prove the analyzer doesn't simply rubber-stamp everything as green, the suite intentionally injects three known defects and asserts exact detection & attribution:
-1. **Injected Text Overlap** → caught as **`DS003`** (`DesignSystemOrXamlBug`).
-2. **Injected Stuck `Opacity = 0` Control** → caught as **`ASY001`** (`AsyncOrPlatformQuirk`).
-3. **Injected Unhandled Fallback Control** → caught as **`RND002`** (`RendererBug`).
-
----
-
-## Using `VisualDiagnosticsAnalyzer` in Your Own CI Gate
+## Running the analyzer in CI
 
 ```csharp
 using XamlHeadless.Core;
