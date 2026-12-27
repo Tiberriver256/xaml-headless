@@ -91,6 +91,33 @@ public sealed class MbtInstantiationAndHostTests : IDisposable
 
         Assert.True(unwrapped);
     }
+
+    [Fact]
+    public void HeadlessWpfEngine_WarmHostHashMode_MatchesFullTreeAndEphemeralBitForBitAndFiresLoaded()
+    {
+        var ciOpts = HeadlessRenderOptions.ForWpf(300, 140, 1.0, TargetTheme.Light).InCiHashMode();
+        var fullOpts = HeadlessRenderOptions.ForWpf(300, 140, 1.0, TargetTheme.Light) with { WritePng = false, WriteLayoutJson = false };
+
+        var (loadedFired, ciHash, treeHash, ephHash, ciNodes, treeNodes, ephNodes) = StaThreadRunner.Run(() =>
+        {
+            using var engine = new HeadlessWpfEngine();
+            bool loaded = false;
+            var btn = new System.Windows.Controls.Button { Content = "Parity", Width = 140, Height = 36 };
+            btn.Loaded += (_, _) => loaded = true;
+
+            var ciArt = engine.RenderElement("Parity", "Ci", btn, ciOpts, _tempDir);
+            var (treeArt, _) = engine.RenderElementWithTree("Parity", "Tree", btn, fullOpts, _tempDir, reuseHostWindow: true);
+            var (ephArt, _) = engine.RenderElementWithTree("Parity", "Eph", btn, fullOpts, _tempDir, reuseHostWindow: false);
+
+            return (loaded, ciArt.PixelSha256, treeArt.PixelSha256, ephArt.PixelSha256, ciArt.NodeCount, treeArt.NodeCount, ephArt.NodeCount);
+        });
+
+        Assert.True(loadedFired, "Warm host must still deliver FrameworkElement.Loaded after detaching duplicate MediaContext window rasterization.");
+        Assert.Equal(ephHash, ciHash);
+        Assert.Equal(ephHash, treeHash);
+        Assert.Equal(ephNodes, ciNodes);
+        Assert.Equal(ephNodes, treeNodes);
+    }
 }
 
 public sealed class SyntheticHostDependency

@@ -7,7 +7,9 @@ namespace XamlHeadless.Diagnostics;
 public sealed record VisualDiffOptions(
     int ChannelTolerance = 0,
     double MaxDiffPixelRatio = 0.0,
-    double MinSsim = 1.0
+    double MinSsim = 1.0,
+    double? MaxMeanDeltaE = null,
+    double? MaxBlockChromaDeltaE = null
 );
 
 public sealed record VisualDiffBounds(
@@ -33,7 +35,11 @@ public sealed record VisualDiffResult(
     double Ssim,
     VisualDiffBounds? ChangedBounds,
     bool Passed,
-    string? SideBySidePngPath = null
+    string? SideBySidePngPath = null,
+    double LuminanceSsim = 1.0,
+    double MeanDeltaE = 0.0,
+    double MaxBlockDeltaE = 0.0,
+    double MaxBlockChromaDeltaE = 0.0
 );
 
 public sealed record TriageReportEntry(
@@ -50,10 +56,13 @@ public sealed record TriageReportEntry(
 
 /// <summary>
 /// Perceptual visual diff engine computing exact per-channel deltas, changed bounding boxes,
-/// 8x8 windowed luminance SSIM, and 3-panel side-by-side triage PNGs (Expected | Actual | Diff Heatmap).
+/// CIEDE2000 perceptual color difference (mean, max 8x8 block, and max 8x8 block chromaticity),
+/// color-aware 8x8 windowed SSIM, and 3-panel side-by-side triage PNGs (Expected | Actual | Diff Heatmap).
 /// </summary>
 public static class VisualDiffEngine
 {
+    private static readonly double[] SrgbToLinearLut = BuildSrgbToLinearLut();
+
     public static VisualDiffResult Compare(
         string expectedPngPath,
         string actualPngPath,
@@ -76,7 +85,11 @@ public static class VisualDiffEngine
                 Ssim: 0.0,
                 ChangedBounds: null,
                 Passed: false,
-                SideBySidePngPath: null);
+                SideBySidePngPath: null,
+                LuminanceSsim: 0.0,
+                MeanDeltaE: 100.0,
+                MaxBlockDeltaE: 100.0,
+                MaxBlockChromaDeltaE: 100.0);
         }
 
         return Compare(expected, actual, options, sideBySideOutputPath);
@@ -103,7 +116,11 @@ public static class VisualDiffEngine
                 Ssim: 0.0,
                 ChangedBounds: null,
                 Passed: false,
-                SideBySidePngPath: null);
+                SideBySidePngPath: null,
+                LuminanceSsim: 0.0,
+                MeanDeltaE: 100.0,
+                MaxBlockDeltaE: 100.0,
+                MaxBlockChromaDeltaE: 100.0);
         }
 
         int width = expected.Width;
@@ -119,6 +136,7 @@ public static class VisualDiffEngine
         int diffPixels = 0;
         int maxDelta = 0;
         long sumAbsError = 0;
+        double sumDeltaE = 0.0;
         int minX = width, minY = height, maxX = -1, maxY = -1;
 
         var expLum = new float[totalPixels];
@@ -151,6 +169,13 @@ public static class VisualDiffEngine
                 if (localMax > maxDelta) maxDelta = localMax;
                 sumAbsError += db + dg + dr + da;
 
+                if (localMax > 0)
+                {
+                    RgbToLab(er, eg, eb, out double l1, out double a1, out double b1);
+                    RgbToLab(ar, ag, ab, out double l2, out double a2, out double b2);
+                    sumDeltaE += ComputeCiede2000(l1, a1, b1, l2, a2, b2, chromaOnly: false);
+                }
+
                 if (localMax > tol)
                 {
                     diffPixels++;
@@ -169,10 +194,19 @@ public static class VisualDiffEngine
 
         double diffRatio = totalPixels > 0 ? (double)diffPixels / totalPixels : 0.0;
         double mae = totalPixels > 0 ? (double)sumAbsError / (totalPixels * 4.0) : 0.0;
-        double ssim = ComputeWindowedSsim(expLum, actLum, width, height);
+        double meanDeltaE = totalPixels > 0 ? sumDeltaE / totalPixels : 0.0;
+        ComputeWindowedColorSsim(
+            expLum, actLum, expBytes, actBytes, width, height,
+            out double colorSsim,
+            out double lumSsim,
+            out double maxBlockDeltaE,
+            out double maxBlockChromaDeltaE);
         VisualDiffBounds? bounds = diffPixels > 0 ? new VisualDiffBounds(minX, minY, maxX, maxY) : null;
 
-        bool passed = diffRatio <= opts.MaxDiffPixelRatio && ssim >= opts.MinSsim;
+        bool passed = diffRatio <= opts.MaxDiffPixelRatio
+            && colorSsim >= opts.MinSsim
+            && (!opts.MaxMeanDeltaE.HasValue || meanDeltaE <= opts.MaxMeanDeltaE.Value)
+            && (!opts.MaxBlockChromaDeltaE.HasValue || maxBlockChromaDeltaE <= opts.MaxBlockChromaDeltaE.Value);
 
         string? writtenPath = null;
         if (!string.IsNullOrWhiteSpace(sideBySideOutputPath))
@@ -190,10 +224,14 @@ public static class VisualDiffEngine
             DiffPixelRatio: Math.Round(diffRatio, 6),
             MaxChannelDelta: maxDelta,
             MeanAbsoluteError: Math.Round(mae, 4),
-            Ssim: Math.Round(ssim, 6),
+            Ssim: Math.Round(colorSsim, 6),
             ChangedBounds: bounds,
             Passed: passed,
-            SideBySidePngPath: writtenPath);
+            SideBySidePngPath: writtenPath,
+            LuminanceSsim: Math.Round(lumSsim, 6),
+            MeanDeltaE: Math.Round(meanDeltaE, 4),
+            MaxBlockDeltaE: Math.Round(maxBlockDeltaE, 4),
+            MaxBlockChromaDeltaE: Math.Round(maxBlockChromaDeltaE, 4));
     }
 
     private static SKBitmap EnsureBgra8888(SKBitmap source)
@@ -213,13 +251,27 @@ public static class VisualDiffEngine
         return converted;
     }
 
-    private static double ComputeWindowedSsim(float[] lumA, float[] lumB, int width, int height)
+    private static void ComputeWindowedColorSsim(
+        float[] lumA,
+        float[] lumB,
+        ReadOnlySpan<byte> expBytes,
+        ReadOnlySpan<byte> actBytes,
+        int width,
+        int height,
+        out double colorSsim,
+        out double luminanceSsim,
+        out double maxBlockDeltaE,
+        out double maxBlockChromaDeltaE)
     {
         const double c1 = (0.01 * 255.0) * (0.01 * 255.0); // 6.5025
         const double c2 = (0.03 * 255.0) * (0.03 * 255.0); // 58.5225
+        const double colorSigma = 6.0; // CIEDE2000 perceptual scale (~3x JND)
         const int block = 8;
 
-        double totalSsim = 0.0;
+        double totalLumSsim = 0.0;
+        double totalColorSsim = 0.0;
+        maxBlockDeltaE = 0.0;
+        maxBlockChromaDeltaE = 0.0;
         int windowCount = 0;
 
         for (int by = 0; by < height; by += block)
@@ -230,23 +282,45 @@ public static class VisualDiffEngine
                 int bw = Math.Min(block, width - bx);
                 int n = bw * bh;
                 double sumA = 0.0, sumB = 0.0;
+                bool blockDiffers = false;
+
                 for (int dy = 0; dy < bh; dy++)
                 {
                     int row = (by + dy) * width + bx;
+                    int byteRow = row * 4;
                     for (int dx = 0; dx < bw; dx++)
                     {
                         sumA += lumA[row + dx];
                         sumB += lumB[row + dx];
+                        int bi = byteRow + dx * 4;
+                        if (!blockDiffers && (expBytes[bi] != actBytes[bi]
+                            || expBytes[bi + 1] != actBytes[bi + 1]
+                            || expBytes[bi + 2] != actBytes[bi + 2]
+                            || expBytes[bi + 3] != actBytes[bi + 3]))
+                        {
+                            blockDiffers = true;
+                        }
                     }
+                }
+
+                if (!blockDiffers)
+                {
+                    totalLumSsim += 1.0;
+                    totalColorSsim += 1.0;
+                    windowCount++;
+                    continue;
                 }
 
                 double muA = sumA / n;
                 double muB = sumB / n;
                 double varA = 0.0, varB = 0.0, cov = 0.0;
+                double sumL1 = 0.0, sumA1 = 0.0, sumB1 = 0.0;
+                double sumL2 = 0.0, sumA2 = 0.0, sumB2 = 0.0;
 
                 for (int dy = 0; dy < bh; dy++)
                 {
                     int row = (by + dy) * width + bx;
+                    int byteRow = row * 4;
                     for (int dx = 0; dx < bw; dx++)
                     {
                         double da = lumA[row + dx] - muA;
@@ -254,6 +328,12 @@ public static class VisualDiffEngine
                         varA += da * da;
                         varB += db * db;
                         cov += da * db;
+
+                        int bi = byteRow + dx * 4;
+                        RgbToLab(expBytes[bi + 2], expBytes[bi + 1], expBytes[bi], out double l1, out double a1, out double b1);
+                        RgbToLab(actBytes[bi + 2], actBytes[bi + 1], actBytes[bi], out double l2, out double a2, out double b2);
+                        sumL1 += l1; sumA1 += a1; sumB1 += b1;
+                        sumL2 += l2; sumA2 += a2; sumB2 += b2;
                     }
                 }
 
@@ -264,12 +344,160 @@ public static class VisualDiffEngine
 
                 double num = (2.0 * muA * muB + c1) * (2.0 * cov + c2);
                 double den = (muA * muA + muB * muB + c1) * (varA + varB + c2);
-                totalSsim += den > 0.0 ? num / den : 1.0;
+                double blockLum = den > 0.0 ? Math.Clamp(num / den, 0.0, 1.0) : 1.0;
+
+                double mL1 = sumL1 / n, mA1 = sumA1 / n, mB1 = sumB1 / n;
+                double mL2 = sumL2 / n, mA2 = sumA2 / n, mB2 = sumB2 / n;
+                double blockDe = ComputeCiede2000(mL1, mA1, mB1, mL2, mA2, mB2, chromaOnly: false);
+                double blockChromaDe = ComputeCiede2000(mL1, mA1, mB1, mL2, mA2, mB2, chromaOnly: true);
+
+                if (blockDe > maxBlockDeltaE) maxBlockDeltaE = blockDe;
+                if (blockChromaDe > maxBlockChromaDeltaE) maxBlockChromaDeltaE = blockChromaDe;
+
+                double ratio = blockDe / colorSigma;
+                double colorFactor = Math.Exp(-(ratio * ratio));
+                double blockColor = blockLum * colorFactor;
+
+                totalLumSsim += blockLum;
+                totalColorSsim += blockColor;
                 windowCount++;
             }
         }
 
-        return windowCount > 0 ? Math.Clamp(totalSsim / windowCount, 0.0, 1.0) : 1.0;
+        luminanceSsim = windowCount > 0 ? Math.Clamp(totalLumSsim / windowCount, 0.0, 1.0) : 1.0;
+        colorSsim = windowCount > 0 ? Math.Clamp(totalColorSsim / windowCount, 0.0, 1.0) : 1.0;
+    }
+
+    private static double[] BuildSrgbToLinearLut()
+    {
+        var lut = new double[256];
+        for (int i = 0; i < 256; i++)
+        {
+            double c = i / 255.0;
+            lut[i] = c <= 0.04045 ? c / 12.92 : Math.Pow((c + 0.055) / 1.055, 2.4);
+        }
+        return lut;
+    }
+
+    internal static void RgbToLab(int r, int g, int b, out double l, out double a, out double bStar)
+    {
+        double lr = SrgbToLinearLut[r];
+        double lg = SrgbToLinearLut[g];
+        double lb = SrgbToLinearLut[b];
+
+        // sRGB -> CIE XYZ (D65 reference white)
+        double x = (0.4124564 * lr + 0.3575761 * lg + 0.1804375 * lb) / 0.95047;
+        double y = (0.2126729 * lr + 0.7151522 * lg + 0.0721750 * lb);
+        double z = (0.0193339 * lr + 0.1191920 * lg + 0.9503041 * lb) / 1.08883;
+
+        static double F(double t) => t > 0.008856 ? Math.Cbrt(t) : (7.787 * t) + (16.0 / 116.0);
+
+        double fx = F(x);
+        double fy = F(y);
+        double fz = F(z);
+
+        l = (116.0 * fy) - 16.0;
+        a = 500.0 * (fx - fy);
+        bStar = 200.0 * (fy - fz);
+    }
+
+    internal static double ComputeCiede2000(
+        double l1, double a1, double b1,
+        double l2, double a2, double b2,
+        bool chromaOnly)
+    {
+        if (chromaOnly)
+        {
+            double lm = 0.5 * (l1 + l2);
+            l1 = lm;
+            l2 = lm;
+        }
+
+        const double deg2Rad = Math.PI / 180.0;
+        const double rad2Deg = 180.0 / Math.PI;
+        const double pow25To7 = 6103515625.0; // 25^7
+
+        double c1 = Math.Sqrt(a1 * a1 + b1 * b1);
+        double c2 = Math.Sqrt(a2 * a2 + b2 * b2);
+        double cBar = 0.5 * (c1 + c2);
+        double cBar7 = Math.Pow(cBar, 7.0);
+        double g = 0.5 * (1.0 - Math.Sqrt(cBar7 / (cBar7 + pow25To7)));
+
+        double a1p = (1.0 + g) * a1;
+        double a2p = (1.0 + g) * a2;
+        double c1p = Math.Sqrt(a1p * a1p + b1 * b1);
+        double c2p = Math.Sqrt(a2p * a2p + b2 * b2);
+
+        static double HueAngle(double ap, double bp)
+        {
+            if (ap == 0.0 && bp == 0.0) return 0.0;
+            double h = Math.Atan2(bp, ap) * rad2Deg;
+            return h < 0.0 ? h + 360.0 : h;
+        }
+
+        double h1p = HueAngle(a1p, b1);
+        double h2p = HueAngle(a2p, b2);
+
+        double dLp = l2 - l1;
+        double dCp = c2p - c1p;
+
+        double dhp;
+        double cProd = c1p * c2p;
+        if (cProd == 0.0)
+        {
+            dhp = 0.0;
+        }
+        else
+        {
+            double dh = h2p - h1p;
+            if (Math.Abs(dh) <= 180.0) dhp = dh;
+            else if (dh > 180.0) dhp = dh - 360.0;
+            else dhp = dh + 360.0;
+        }
+
+        double dHp = 2.0 * Math.Sqrt(cProd) * Math.Sin(0.5 * dhp * deg2Rad);
+        double lBarP = 0.5 * (l1 + l2);
+        double cBarP = 0.5 * (c1p + c2p);
+
+        double hBarP;
+        if (cProd == 0.0)
+        {
+            hBarP = h1p + h2p;
+        }
+        else if (Math.Abs(h1p - h2p) <= 180.0)
+        {
+            hBarP = 0.5 * (h1p + h2p);
+        }
+        else if (h1p + h2p < 360.0)
+        {
+            hBarP = 0.5 * (h1p + h2p + 360.0);
+        }
+        else
+        {
+            hBarP = 0.5 * (h1p + h2p - 360.0);
+        }
+
+        double t = 1.0
+            - 0.17 * Math.Cos((hBarP - 30.0) * deg2Rad)
+            + 0.24 * Math.Cos((2.0 * hBarP) * deg2Rad)
+            + 0.32 * Math.Cos((3.0 * hBarP + 6.0) * deg2Rad)
+            - 0.20 * Math.Cos((4.0 * hBarP - 63.0) * deg2Rad);
+
+        double dTheta = 30.0 * Math.Exp(-Math.Pow((hBarP - 275.0) / 25.0, 2.0));
+        double cBarP7 = Math.Pow(cBarP, 7.0);
+        double rC = 2.0 * Math.Sqrt(cBarP7 / (cBarP7 + pow25To7));
+
+        double lm50Sq = (lBarP - 50.0) * (lBarP - 50.0);
+        double sL = 1.0 + (0.015 * lm50Sq) / Math.Sqrt(20.0 + lm50Sq);
+        double sC = 1.0 + 0.045 * cBarP;
+        double sH = 1.0 + 0.015 * cBarP * t;
+        double rT = -Math.Sin(2.0 * dTheta * deg2Rad) * rC;
+
+        double termL = dLp / sL;
+        double termC = dCp / sC;
+        double termH = dHp / sH;
+        double sum = (termL * termL) + (termC * termC) + (termH * termH) + (rT * termC * termH);
+        return sum > 0.0 ? Math.Sqrt(sum) : 0.0;
     }
 
     private static void WriteSideBySideDiffPng(
@@ -411,7 +639,7 @@ public static class VisualTriageReportGenerator
             sb.Append($"<div class=\"meta\">Expected SHA: {WebUtility.HtmlEncode(entry.ExpectedSha)} | Actual SHA: {WebUtility.HtmlEncode(entry.ActualSha)}");
             if (entry.Diff is { } d)
             {
-                sb.Append($" | SSIM: {d.Ssim:F4} | Diff: {d.DiffPixels}/{d.TotalPixels} ({d.DiffPixelRatio * 100.0:F2}%) | MaxDelta: {d.MaxChannelDelta}");
+                sb.Append($" | ColorSSIM: {d.Ssim:F4} | LumSSIM: {d.LuminanceSsim:F4} | MeanΔE00: {d.MeanDeltaE:F2} | MaxChromaΔE00: {d.MaxBlockChromaDeltaE:F2} | Diff: {d.DiffPixels}/{d.TotalPixels} ({d.DiffPixelRatio * 100.0:F2}%) | MaxDelta: {d.MaxChannelDelta}");
                 if (d.ChangedBounds is { } b)
                     sb.Append($" | Box: ({b.MinX},{b.MinY})..({b.MaxX},{b.MaxY})");
             }

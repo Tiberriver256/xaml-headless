@@ -20,7 +20,7 @@ public static class TimeToTestRunner
         string tempDir,
         int maxStatesPerComponent = 12,
         Action<LibraryTimeToTestReport>? onLibraryCompleted = null,
-        bool parallelWpf = true,
+        bool parallelWpf = false,
         int maxWpfWorkers = 0)
     {
         var reports = new List<LibraryTimeToTestReport>(9);

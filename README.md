@@ -197,7 +197,7 @@ var (artifact, layoutTree) = engine.RenderViewWithTree(
 
 ## Verification and fault attribution
 
-`XamlHeadless.Diagnostics` combines layout-vs-pixel fault attribution (`VisualDiagnosticsAnalyzer`), perceptual SSIM diffing and interactive single-file HTML triage reports (`VisualDiffEngine` and `VisualTriageReportGenerator`), W3C/Figma design-token and WCAG 2.1 contrast oracles (`DesignTokenSpecOracle`), cross-OS layout IoU calibration (`CalibrationEvaluator` plus `.github/workflows/calibration.yml`), and compiled IL hot-path auditing (`CausalProfiler`). Visual failures are classified into three buckets:
+`XamlHeadless.Diagnostics` combines layout-vs-pixel fault attribution (`VisualDiagnosticsAnalyzer`), CIEDE2000 color-aware SSIM diffing and interactive single-file HTML triage reports (`VisualDiffEngine` and `VisualTriageReportGenerator`), W3C/Figma design-token and WCAG 2.1 contrast oracles (`DesignTokenSpecOracle`), cross-OS layout IoU and chromaticity calibration (`CalibrationEvaluator` plus `.github/workflows/calibration.yml`), and compiled IL hot-path auditing (`CausalProfiler`). Visual failures are classified into three buckets:
 
 - `DS001` and `DS003` (`DesignSystemOrXamlBug`). Zero-size text collapse or sibling text overlap over 30%.
 - `ASY001` (`AsyncOrPlatformQuirk`). Visible leaf stuck at opacity `<= 0.01`, excluding dormant WPF template overlays.
@@ -205,13 +205,13 @@ var (artifact, layoutTree) = engine.RenderViewWithTree(
 
 Measured results on Linux x64:
 
-- 72 of 72 xUnit tests pass (0 Release warnings across 9 projects), covering property-based tests, differential checks, perceptual SSIM diffs, HTML triage generation, W3C design-token WCAG checks, synthetic pointer/keyboard inputs, cross-OS layout IoU calibration, CLI commands, and constructor/container synthesis.
-- Coverlet line coverage: `XamlHeadless.Core` 99.1% (924/932), `XamlHeadless.Wpf` 91.1% (1,468/1,612), `XamlHeadless.Diagnostics` 89.0% (3,656/4,110), `XamlHeadless.Maui` 86.6% (4,088/4,722), `XamlHeadless.Cli` 66.4% (590/888).
+- 75 of 75 xUnit tests pass (0 Release warnings across 9 projects), covering property-based tests, differential checks, color-aware SSIM and CIEDE2000 diffs, HTML triage generation, W3C design-token WCAG checks, synthetic pointer/keyboard inputs, cross-OS layout IoU and color calibration, CLI commands, warm host parity, and constructor/container synthesis.
+- Coverlet line coverage: `XamlHeadless.Core` 99.1% (924/932), `XamlHeadless.Wpf` 89.6% (1,604/1,790), `XamlHeadless.Diagnostics` 89.5% (4,106/4,586), `XamlHeadless.Maui` 86.6% (4,088/4,722), `XamlHeadless.Cli` 66.5% (600/902).
 - 30 of 30 conformance tests pass (18 MAUI and 12 WPF), including 5 consecutive bit-exact SHA-256 runs.
 - 17 of 17 real scenes across 9 unmodified libraries pass with 100.0% engine coverage, 1,743 visual nodes, 717 leaves, 0 errors, and 0 warnings.
 - 3 of 3 controlled fault-injection proofs catch `DS003`, `ASY001`, and `RND002`.
-- 10 hot rendering methods pass compiled IL auditing with 0 `box` opcodes.
-- Multi-process parallel model-based testing traverses 425 components (263 exhaustive and 165 bounded), 3,001 states, 7,233 live-instance transitions, and 9,223 oracle checks (99.1% pass rate) across all 9 unmodified libraries in 32.14 seconds wall time (1.6x faster than sequential on 4 vCPUs).
+- 11 hot rendering methods (including `HeadlessWpfEngine.RenderElementCore`) pass compiled IL auditing with 0 `box` opcodes.
+- Single-process model-based testing traverses 426 components (263 exhaustive and 165 bounded), 3,012 states, 6,530 live-instance transitions, and 10,180 oracle checks (99.2% pass rate) across all 9 unmodified libraries in 26.12 seconds wall time (25.88 seconds CPU sum, cutting WPF processor time by 49.6% vs the prior sequential baseline).
 - 150+ exported Win32 C functions intercept 25 live calls across 15 unique Win32 APIs during verification.
 - `dotnet pack -c Release` produces all 5 NuGet packages (`XamlHeadless.Core`, `XamlHeadless.Diagnostics`, `XamlHeadless.Maui`, `XamlHeadless.Wpf` with `runtimes/linux-x64/native/libwin32headless.so`, and `XamlHeadless.Cli`) with 0 warnings.
 
@@ -235,30 +235,30 @@ Measured in `Release` mode on Linux x64 (`.NET 10.0.15`, 4 vCPUs, no GPU):
 | [Native Win32 shim](docs/win32-shim.md) | `libwin32headless.so`, `DllImportResolver`, 15 intercepted DLLs, live telemetry, and adding exports. |
 | [.NET MAUI platform profiles](docs/maui-platform-profiles.md) | Windows, Android, and iOS metric table, `OnPlatform`, `AppThemeBinding`, and 6-cell matrix testing. |
 | [Fault attribution](docs/fault-attribution.md) | Diagnostic codes (`RND*`, `ASY*`, `DS*`), decision flow, conformance tests, and fault-injection proofs. |
-| [Model-based testing](docs/model-based-testing.md) | Multi-process parallel FSM walks, constructor/host synthesis, synthetic inputs, W3C token WCAG oracles, and Time to test. |
-| [Onboarding a design system](docs/onboarding-design-system.md) | CLI usage, NuGet packaging, C# integration, perceptual diffing and HTML triage reports, cross-OS calibration, and troubleshooting. |
+| [Model-based testing](docs/model-based-testing.md) | Single-process FSM walks, constructor/host synthesis, synthetic inputs, W3C token WCAG oracles, and Time to test. |
+| [Onboarding a design system](docs/onboarding-design-system.md) | CLI usage, NuGet packaging, C# integration, CIEDE2000 color-aware diffing and HTML triage reports, cross-OS calibration, and troubleshooting. |
 | [Benchmarks and profiling](docs/benchmarks.md) | Optimization deltas, `RenderPhaseTimings` fields, and CI runner capacity math. |
 | [API reference](docs/api-reference.md) | Public types and method signatures across all five packages. |
 | [Engineering rules](AGENTS.md) | 24 non-negotiable `pstack` principles and `.agents/skills/` (`poteto-mode`, `deslop`, `unslop`, `benchmark-checklist`, `verify-xaml-headless`). |
 
 ## Time to test
 
-`LibraryModelTestRunner` and `ComponentStateMachineBuilder` reflect over every public component in an unmodified WPF or .NET MAUI assembly (synthesizing dependencies for parameterized constructors and wrapping faulted child-only WPF controls via `WpfContainerHostHelper`), mount and snapshot State 0 after styles apply, walk Eulerian-ordered transitions plus optional synthetic pointer/keyboard interactions on the live mounted control instance with deterministic virtual-time animation clocks, and verify five step-by-step oracles (`PropertyConformance`, `RoundTripVisualInvariance`, `Commutativity`, `RuntimeFault`, and pluggable `SpecOracle` / `DesignTokenSpecOracle`). WPF libraries shard across isolated worker processes in LPT order concurrently with in-process MAUI testing. See [Model-based testing](docs/model-based-testing.md) or reproduce with `dotnet run --project src/XamlHeadless.Verification/XamlHeadless.Verification.csproj -c Release --no-build -- --time-to-test` (add `--exhaustive`, `--sequential-wpf`, `--workers=N`, or `--violations`).
+`LibraryModelTestRunner` and `ComponentStateMachineBuilder` reflect over every public component in an unmodified WPF or .NET MAUI assembly (synthesizing dependencies for parameterized constructors and wrapping faulted child-only WPF controls via `WpfContainerHostHelper`), mount and snapshot State 0 after styles apply, walk Eulerian-ordered transitions plus optional synthetic pointer/keyboard interactions on the live mounted control instance with deterministic virtual-time animation clocks, and verify five step-by-step oracles (`PropertyConformance`, `RoundTripVisualInvariance`, `Commutativity`, `RuntimeFault`, and pluggable `SpecOracle` / `DesignTokenSpecOracle`). All 9 libraries run in a single process by default so both wall-clock time and processor time stay minimal (with `--parallel-wpf` available as an opt-in multi-process mode). See [Model-based testing](docs/model-based-testing.md) or reproduce with `dotnet run --project src/XamlHeadless.Verification/XamlHeadless.Verification.csproj -c Release --no-build -- --time-to-test` (add `--exhaustive`, `--parallel-wpf`, `--workers=N`, or `--violations`).
 
-Measured in `Release` mode on Linux x64 (`.NET 10.0.15`, 4 vCPUs, `360x180` CI hash mode, 12-state and 24-transition cap per component, LPT-batched multi-process parallel execution):
+Measured in `Release` mode on Linux x64 (`.NET 10.0.15`, 4 vCPUs, `360x180` CI hash mode, 12-state and 24-transition cap per component, single-process execution):
 
-| Framework | Library | Version | Components (rendered / discovered) | Exhaustive / constructible | States | Live transitions | Oracle checks (passed / total) | Violations | Worker time |
+| Framework | Library | Version | Components (rendered / discovered) | Exhaustive / constructible | States | Live transitions | Oracle checks (passed / total) | Violations | Time to test |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| WPF | [WPF-UI (`Wpf.Ui`)](https://github.com/lepoco/wpfui) | `4.3.0` | `65 / 66` | `40 / 65` | `429` | `1,056` | `1,261 / 1,267` | `6` | `7.62 s` |
-| WPF | [MaterialDesignInXAML](https://github.com/MaterialDesignInXAML/MaterialDesignInXamlToolkit) | `5.4.0` | `42 / 43` | `27 / 42` | `294` | `717` | `838 / 842` | `4` | `20.08 s` |
-| WPF | [MahApps.Metro](https://github.com/MahApps/MahApps.Metro) and ControlzEx | `3.0.0` | `69 / 78` | `40 / 69` | `512` | `1,076` | `1,583 / 1,584` | `1` | `17.24 s` |
-| WPF | [HandyControl](https://github.com/HandyOrg/HandyControl) | `3.5.1` | `118 / 123` | `92 / 118` | `671` | `1,763` | `2,032 / 2,037` | `5` | `24.21 s` |
-| WPF | [ModernWpfUI](https://github.com/Kinnara/ModernWpf) | `0.9.6` | `40 / 44` | `24 / 41` | `286` | `718` | `840 / 868` | `28` | `10.39 s` |
-| .NET MAUI | [UraniumUI.Material](https://github.com/enisn/UraniumUI) and MaterialSymbols | `3.0.0` | `22 / 24` | `11 / 22` | `187` | `469` | `588 / 608` | `20` | `2.42 s` |
-| .NET MAUI | [AlohaKit](https://github.com/jsuarezruiz/AlohaKit) | `1.0.100` | `18 / 20` | `13 / 19` | `118` | `302` | `359 / 364` | `5` | `1.19 s` |
-| .NET MAUI | [Syncfusion.Maui.Toolkit](https://github.com/syncfusion/maui-toolkit) | `1.0.13` | `43 / 55` | `10 / 44` | `454` | `996` | `1,493 / 1,501` | `8` | `4.01 s` |
-| .NET MAUI | [CommunityToolkit.Maui](https://github.com/CommunityToolkit/Maui) and SkiaSharp | `14.2.2` | `8 / 9` | `6 / 8` | `50` | `136` | `149 / 152` | `3` | `392 ms` |
-| **Total** | **9 unmodified MIT libraries** | | **`425 / 462`** | **`263 / 428`** | **`3,001`** | **`7,233`** | **`9,143 / 9,223`** | **`80`** | **`32.14 s` wall** |
+| WPF | [WPF-UI (`Wpf.Ui`)](https://github.com/lepoco/wpfui) | `4.3.0` | `65 / 66` | `40 / 65` | `429` | `946` | `1,376 / 1,382` | `6` | `3.20 s` |
+| WPF | [MaterialDesignInXAML](https://github.com/MaterialDesignInXAML/MaterialDesignInXamlToolkit) | `5.4.0` | `42 / 43` | `27 / 42` | `294` | `649` | `940 / 941` | `1` | `3.70 s` |
+| WPF | [MahApps.Metro](https://github.com/MahApps/MahApps.Metro) and ControlzEx | `3.0.0` | `69 / 78` | `40 / 69` | `512` | `986` | `1,784 / 1,784` | `0` | `4.24 s` |
+| WPF | [HandyControl](https://github.com/HandyOrg/HandyControl) | `3.5.1` | `118 / 123` | `92 / 118` | `671` | `1,555` | `2,215 / 2,220` | `5` | `9.20 s` |
+| WPF | [ModernWpfUI](https://github.com/Kinnara/ModernWpf) | `0.9.6` | `41 / 44` | `24 / 41` | `297` | `669` | `944 / 973` | `29` | `2.35 s` |
+| .NET MAUI | [UraniumUI.Material](https://github.com/enisn/UraniumUI) and MaterialSymbols | `3.0.0` | `22 / 24` | `11 / 22` | `187` | `420` | `619 / 643` | `24` | `890 ms` |
+| .NET MAUI | [AlohaKit](https://github.com/jsuarezruiz/AlohaKit) | `1.0.100` | `18 / 20` | `13 / 19` | `118` | `270` | `400 / 403` | `3` | `376 ms` |
+| .NET MAUI | [Syncfusion.Maui.Toolkit](https://github.com/syncfusion/maui-toolkit) | `1.0.13` | `43 / 55` | `10 / 44` | `454` | `915` | `1,661 / 1,670` | `9` | `1.78 s` |
+| .NET MAUI | [CommunityToolkit.Maui](https://github.com/CommunityToolkit/Maui) and SkiaSharp | `14.2.2` | `8 / 9` | `6 / 8` | `50` | `120` | `161 / 164` | `3` | `142 ms` |
+| **Total** | **9 unmodified MIT libraries** | | **`426 / 462`** | **`263 / 428`** | **`3,012`** | **`6,530`** | **`10,100 / 10,180`** | **`80`** | **`26.12 s` wall (`25.88 s` CPU)** |
 
 ## Known limits
 

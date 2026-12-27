@@ -25,7 +25,7 @@ Measured in `Release` mode (`dotnet run -c Release --no-build`) on Linux x64 (`.
 | Pooled `RenderTargetBitmap.Clear()` and persistent root `Border` | `76.6 ms` | `10.5 ms` | `2.13 MB` | -60% latency, -90% alloc |
 | CI hash mode (`WritePng: false`, `stackalloc` `SHA256.TryHashData`) | `42.8 ms` | `10.7 ms` | `1.87 MB` | -78% latency, -91% alloc |
 
-Pooling `RenderTargetBitmap` across matching `(pixelWidth, pixelHeight, dpi)` eliminated ~5.8 MB of per-frame bitmap allocations and cut WPF rasterization time from 40.6 ms to 10.5 ms.
+Pooling `RenderTargetBitmap` across matching `(pixelWidth, pixelHeight, dpi)` eliminated ~5.8 MB of per-frame bitmap allocations and cut WPF rasterization time from 40.6 ms to 10.5 ms. Detaching the headless window's `PlatformWindowTarget` from `MediaContext` (`UnregisterICompositionTarget`) removes duplicate software raster passes during `PumpDispatcher()`, skipping full `LayoutNode` allocation in CI hash mode (`WriteLayoutJson: false`) via `CountVisualTreeNodes`, and binding `TimeManager` delegates cuts single-process WPF model-based testing CPU time from `45.05 s` to `22.69 s` (`-49.6%`).
 
 ### MAUI IL hygiene, pooled `SKPaint`, and conditional settle pass
 
@@ -37,7 +37,7 @@ Pooling `RenderTargetBitmap` across matching `(pixelWidth, pixelHeight, dpi)` el
 
 ## Compiled IL hot-path audit
 
-`XamlHeadless.Verification` verifies compiled Release IL directly via `System.Reflection.Metadata` and fails if any hot method reintroduces boxing:
+`XamlHeadless.Verification` verifies compiled Release IL directly via `System.Reflection.Metadata` across 11 hot methods (including `HeadlessWpfEngine.RenderElementCore`) and fails if any hot method reintroduces boxing:
 
 | Method | IL bytes | `box` | `newobj` | `callvirt` |
 | :--- | :---: | :---: | :---: | :---: |

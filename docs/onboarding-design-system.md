@@ -116,7 +116,7 @@ foreach (var theme in new[] { TargetTheme.Light, TargetTheme.Dark })
 Both engines produce identical `PixelSha256` digests across repeated runs. Split CI into two steps:
 
 1. Run CI hash mode (`WritePng: false, WriteLayoutJson: false`) and compare `artifact.PixelSha256` against a committed `snapshots.lock.json` via `SnapshotLockfile` or `xaml-headless test`.
-2. When a digest changes, re-render only the changed scenes with `WritePng: true, WriteLayoutJson: true`, run `VisualDiffEngine.Compare(...)` (8x8 windowed SSIM, channel tolerance, changed bounding box, and 3-panel `Expected | Actual | Diff Heatmap` PNG), and emit a single-file interactive HTML report with `VisualTriageReportGenerator.WriteHtmlReport(...)` or `xaml-headless diff --report triage.html`.
+2. When a digest changes, re-render only the changed scenes with `WritePng: true, WriteLayoutJson: true`, run `VisualDiffEngine.Compare(...)` (CIEDE2000 color-aware 8x8 windowed SSIM, mean and block chromaticity Delta E, channel tolerance, changed bounding box, and 3-panel `Expected | Actual | Diff Heatmap` PNG), and emit a single-file interactive HTML report with `VisualTriageReportGenerator.WriteHtmlReport(...)` or `xaml-headless diff --report triage.html`.
 
 ### Drop-in CLI and NuGet packages
 
@@ -128,7 +128,7 @@ dotnet tool install --local --add-source ./nupkg XamlHeadless.Cli
 
 # Render standalone XAML, diff PNGs, or run full stateful MBT with W3C tokens and lockfiles
 dotnet xaml-headless render button.xaml --framework wpf --out out/
-dotnet xaml-headless diff baseline.png current.png --out diff.png --report triage.html --min-ssim 0.98
+dotnet xaml-headless diff baseline.png current.png --out diff.png --report triage.html --min-ssim 0.98 --max-mean-delta-e 2.0 --max-chroma-delta-e 3.5
 dotnet xaml-headless test MyDesignSystem.dll --framework maui --profile android --interactions --tokens tokens.json --lockfile snapshots.lock.json --report triage.html
 ```
 
@@ -138,7 +138,7 @@ Run `.github/workflows/calibration.yml` (or compare exported manifest directorie
 
 ```bash
 dotnet run --project src/XamlHeadless.Verification/XamlHeadless.Verification.csproj -c Release --no-build -- --calibrate-export artifacts/linux
-xaml-headless calibrate compare artifacts/windows artifacts/linux --out artifacts/report --min-ssim 0.80 --min-iou 0.85
+xaml-headless calibrate compare artifacts/windows artifacts/linux --out artifacts/report --min-ssim 0.80 --min-iou 0.85 --max-mean-delta-e 2.5 --max-chroma-delta-e 4.0
 ```
 
 ## 5. Font determinism

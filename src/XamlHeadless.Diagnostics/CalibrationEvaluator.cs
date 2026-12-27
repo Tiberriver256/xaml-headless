@@ -53,7 +53,9 @@ public sealed record CalibrationSceneScore(
     int TotalCandNodes,
     string? DiffImagePath,
     bool Passed,
-    string Summary
+    string Summary,
+    double MeanDeltaE = 0.0,
+    double MaxBlockChromaDeltaE = 0.0
 );
 
 public sealed record CalibrationSuiteReport(
@@ -67,12 +69,16 @@ public sealed record CalibrationSuiteReport(
     double MeanLayoutIoU,
     int PassedCount,
     int TotalCount,
-    bool Passed
+    bool Passed,
+    double MaxMeanDeltaEThreshold = 2.5,
+    double MaxBlockChromaDeltaEThreshold = 4.0,
+    double MaxObservedMeanDeltaE = 0.0,
+    double MaxObservedBlockChromaDeltaE = 0.0
 );
 
 /// <summary>
-/// Evaluates layout bounding-box IoU and perceptual SSIM between a real-OS reference capture
-/// (for example Windows native WPF) and a Linux headless capture.
+/// Evaluates layout bounding-box IoU, color-aware SSIM, and CIEDE2000 color accuracy between
+/// a real-OS reference capture (for example Windows native WPF) and a Linux headless capture.
 /// </summary>
 public static class CalibrationEvaluator
 {
@@ -166,22 +172,47 @@ public static class CalibrationEvaluator
         LayoutNode candidateLayout,
         string? diffImageOutputPath = null,
         double minSsim = 0.85,
-        double minIoU = 0.85)
+        double minIoU = 0.85,
+        double maxMeanDeltaE = 2.5,
+        double maxBlockChromaDeltaE = 4.0)
+        => CompareSceneInternal(
+            sceneId, framework, profile, referencePngPath, candidatePngPath,
+            referenceLayout, candidateLayout, diffImageOutputPath,
+            minSsim, minIoU, maxMeanDeltaE, maxBlockChromaDeltaE).Score;
+
+    private static (CalibrationSceneScore Score, VisualDiffResult Diff) CompareSceneInternal(
+        string sceneId,
+        string framework,
+        string profile,
+        string referencePngPath,
+        string candidatePngPath,
+        LayoutNode referenceLayout,
+        LayoutNode candidateLayout,
+        string? diffImageOutputPath,
+        double minSsim,
+        double minIoU,
+        double maxMeanDeltaE,
+        double maxBlockChromaDeltaE)
     {
         var diffOptions = new VisualDiffOptions(
             ChannelTolerance: 6,
             MaxDiffPixelRatio: 1.0,
-            MinSsim: minSsim);
+            MinSsim: minSsim,
+            MaxMeanDeltaE: maxMeanDeltaE,
+            MaxBlockChromaDeltaE: maxBlockChromaDeltaE);
         var diff = VisualDiffEngine.Compare(referencePngPath, candidatePngPath, diffOptions, diffImageOutputPath);
 
         var iouMatches = ComputeLayoutIoU(referenceLayout, candidateLayout, out double meanIoU, out double minNodeIoU);
         int matchedNodes = iouMatches.Count(m => m.Matched);
         var candNamed = FlattenNamedNodes(candidateLayout);
         int candCount = candNamed.Count > 0 ? candNamed.Count : FlattenStructuralNodes(candidateLayout).Count;
-        bool passed = diff.Ssim >= minSsim && meanIoU >= minIoU;
+        bool passed = diff.Ssim >= minSsim
+            && diff.MeanDeltaE <= maxMeanDeltaE
+            && diff.MaxBlockChromaDeltaE <= maxBlockChromaDeltaE
+            && meanIoU >= minIoU;
 
-        string summary = $"SSIM={diff.Ssim:F4} (min {minSsim:F2}), MeanIoU={meanIoU:F4} (min {minIoU:F2}), MinNodeIoU={minNodeIoU:F4}, Matched={matchedNodes}/{iouMatches.Count}";
-        return new CalibrationSceneScore(
+        string summary = $"ColorSSIM={diff.Ssim:F4} (min {minSsim:F2}), MeanΔE00={diff.MeanDeltaE:F2} (max {maxMeanDeltaE:F1}), MaxChromaΔE00={diff.MaxBlockChromaDeltaE:F2} (max {maxBlockChromaDeltaE:F1}), MeanIoU={meanIoU:F4} (min {minIoU:F2}), Matched={matchedNodes}/{iouMatches.Count}";
+        var score = new CalibrationSceneScore(
             SceneId: sceneId,
             Framework: framework,
             Profile: profile,
@@ -194,7 +225,10 @@ public static class CalibrationEvaluator
             TotalCandNodes: candCount,
             DiffImagePath: diff.SideBySidePngPath,
             Passed: passed,
-            Summary: summary);
+            Summary: summary,
+            MeanDeltaE: Math.Round(diff.MeanDeltaE, 4),
+            MaxBlockChromaDeltaE: Math.Round(diff.MaxBlockChromaDeltaE, 4));
+        return (score, diff);
     }
 
     public static CalibrationSuiteReport CompareDirectories(
@@ -202,7 +236,9 @@ public static class CalibrationEvaluator
         string candidateDir,
         string outputDir,
         double minSsim = 0.85,
-        double minIoU = 0.85)
+        double minIoU = 0.85,
+        double maxMeanDeltaE = 2.5,
+        double maxBlockChromaDeltaE = 4.0)
     {
         string refManifestPath = Path.Combine(referenceDir, "calibration_manifest.json");
         string candManifestPath = Path.Combine(candidateDir, "calibration_manifest.json");
@@ -240,7 +276,7 @@ public static class CalibrationEvaluator
                 ?? new LayoutNode { Type = "Unknown" };
 
             string diffPng = Path.Combine(diffDir, $"{refScene.SceneId}.diff.png");
-            var score = CompareScene(
+            var (score, visualDiff) = CompareSceneInternal(
                 refScene.SceneId,
                 refScene.Framework,
                 refScene.Profile,
@@ -250,10 +286,11 @@ public static class CalibrationEvaluator
                 candLayout,
                 diffPng,
                 minSsim,
-                minIoU);
+                minIoU,
+                maxMeanDeltaE,
+                maxBlockChromaDeltaE);
             scores.Add(score);
 
-            var visualDiff = VisualDiffEngine.Compare(refPng, candPng, new VisualDiffOptions(6, 1.0, minSsim));
             triageEntries.Add(new TriageReportEntry(
                 Key: refScene.SceneId,
                 Framework: $"{refScene.Framework} ({refScene.Profile})",
@@ -268,6 +305,8 @@ public static class CalibrationEvaluator
 
         double meanSsim = scores.Count == 0 ? 0.0 : scores.Average(s => s.Ssim);
         double meanIoU = scores.Count == 0 ? 0.0 : scores.Average(s => s.MeanLayoutIoU);
+        double maxObsMeanDe = scores.Count == 0 ? 0.0 : scores.Max(s => s.MeanDeltaE);
+        double maxObsChromaDe = scores.Count == 0 ? 0.0 : scores.Max(s => s.MaxBlockChromaDeltaE);
         int passedCount = scores.Count(s => s.Passed);
 
         var report = new CalibrationSuiteReport(
@@ -281,7 +320,11 @@ public static class CalibrationEvaluator
             MeanLayoutIoU: Math.Round(meanIoU, 6),
             PassedCount: passedCount,
             TotalCount: scores.Count,
-            Passed: scores.Count > 0 && passedCount == scores.Count);
+            Passed: scores.Count > 0 && passedCount == scores.Count,
+            MaxMeanDeltaEThreshold: maxMeanDeltaE,
+            MaxBlockChromaDeltaEThreshold: maxBlockChromaDeltaE,
+            MaxObservedMeanDeltaE: Math.Round(maxObsMeanDe, 4),
+            MaxObservedBlockChromaDeltaE: Math.Round(maxObsChromaDe, 4));
 
         File.WriteAllText(Path.Combine(outputDir, "calibration_report.json"), JsonSerializer.Serialize(report, JsonOptions));
         VisualTriageReportGenerator.WriteHtmlReport(
@@ -299,14 +342,15 @@ public static class CalibrationEvaluator
         sb.AppendLine($"## Cross-OS Calibration Report ({report.ReferencePlatform} vs {report.CandidatePlatform})");
         sb.AppendLine();
         sb.AppendLine($"- Scenes passed: **{report.PassedCount} / {report.TotalCount}**");
-        sb.AppendLine($"- Mean SSIM: **{report.MeanSsim:F4}** (threshold `{report.MinSsimThreshold:F2}`)");
-        sb.AppendLine($"- Mean Layout IoU: **{report.MeanLayoutIoU:F4}** (threshold `{report.MinIoUThreshold:F2}`)");
+        sb.AppendLine($"- Mean Color SSIM: **{report.MeanSsim:F4}** (min `{report.MinSsimThreshold:F2}`)");
+        sb.AppendLine($"- Max Mean ΔE00: **{report.MaxObservedMeanDeltaE:F2}** (max `{report.MaxMeanDeltaEThreshold:F1}`), Max Block Chroma ΔE00: **{report.MaxObservedBlockChromaDeltaE:F2}** (max `{report.MaxBlockChromaDeltaEThreshold:F1}`)");
+        sb.AppendLine($"- Mean Layout IoU: **{report.MeanLayoutIoU:F4}** (min `{report.MinIoUThreshold:F2}`)");
         sb.AppendLine();
-        sb.AppendLine("| Scene | Framework | SSIM | Diff Pixels | Mean Layout IoU | Min Node IoU | Matched Nodes | Status |");
-        sb.AppendLine("| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |");
+        sb.AppendLine("| Scene | Framework | Color SSIM | Mean ΔE00 | Max Chroma ΔE00 | Diff Pixels | Mean Layout IoU | Matched Nodes | Status |");
+        sb.AppendLine("| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |");
         foreach (var s in report.Scenes)
         {
-            sb.AppendLine($"| `{s.SceneId}` | {s.Framework} ({s.Profile}) | `{s.Ssim:F4}` | `{s.DiffPixelRatio * 100.0:F2}%` | `{s.MeanLayoutIoU:F4}` | `{s.MinLayoutIoU:F4}` | `{s.MatchedNodes}/{s.TotalRefNodes}` | {(s.Passed ? "PASS" : "FAIL")} |");
+            sb.AppendLine($"| `{s.SceneId}` | {s.Framework} ({s.Profile}) | `{s.Ssim:F4}` | `{s.MeanDeltaE:F2}` | `{s.MaxBlockChromaDeltaE:F2}` | `{s.DiffPixelRatio * 100.0:F2}%` | `{s.MeanLayoutIoU:F4}` | `{s.MatchedNodes}/{s.TotalRefNodes}` | {(s.Passed ? "PASS" : "FAIL")} |");
         }
         return sb.ToString();
     }

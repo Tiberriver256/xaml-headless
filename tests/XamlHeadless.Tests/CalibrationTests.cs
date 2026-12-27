@@ -203,6 +203,56 @@ public class CalibrationTests : IDisposable
         }
     }
 
+    [Fact]
+    public void CompareScene_RejectsSixVisiblyRedderUiScenesEvenWhenLayoutMatches()
+    {
+        var layout = new LayoutNode
+        {
+            Type = "Grid",
+            Name = "Root",
+            X = 0,
+            Y = 0,
+            Width = 200,
+            Height = 120,
+            IsVisible = true
+        };
+
+        // 6 representative Figma UI color regressions with visibly stronger red values:
+        var scenarios = new (string Name, SKColor BaseBg, SKColor BaseCard, SKColor RedBg, SKColor RedCard)[]
+        {
+            ("figma_light_surface_red_cast",    new SKColor(220, 220, 220), new SKColor(200, 205, 215), new SKColor(240, 220, 220), new SKColor(225, 205, 215)),
+            ("figma_white_bg_redder_card",      SKColors.White,             new SKColor(215, 220, 228), SKColors.White,             new SKColor(245, 220, 228)),
+            ("figma_dark_slate_red_cast",       new SKColor(15, 23, 42),    new SKColor(30, 41, 59),    new SKColor(40, 23, 42),    new SKColor(60, 41, 59)),
+            ("figma_blue_button_redder",        SKColors.White,             new SKColor(37, 99, 235),   SKColors.White,             new SKColor(92, 99, 235)),
+            ("figma_white_bg_pink_tint",        new SKColor(248, 250, 252), new SKColor(226, 232, 240), new SKColor(255, 232, 234), new SKColor(248, 220, 228)),
+            ("figma_iso_luminant_blue_to_red",  SKColors.White,             new SKColor(37, 99, 235),   SKColors.White,             new SKColor(200, 59, 43)),
+        };
+
+        foreach (var (name, baseBg, baseCard, redBg, redCard) in scenarios)
+        {
+            string refPng = Path.Combine(_tempDir, $"{name}_ref.png");
+            string candPng = Path.Combine(_tempDir, $"{name}_cand.png");
+            WriteSolidRectPng(refPng, 200, 120, baseBg, new SKRectI(24, 24, 176, 96), baseCard);
+            WriteSolidRectPng(candPng, 200, 120, redBg, new SKRectI(24, 24, 176, 96), redCard);
+
+            var score = CalibrationEvaluator.CompareScene(
+                name, "WPF", "WpfWindows", refPng, candPng, layout, layout, minSsim: 0.80, minIoU: 0.85);
+
+            Assert.False(score.Passed, $"Scene '{name}' with visibly stronger red should FAIL calibration (SSIM={score.Ssim}, MeanDE={score.MeanDeltaE}, MaxBlockChromaDE={score.MaxBlockChromaDeltaE})");
+        }
+
+        // Positive control: neutral grayscale stroke anti-aliasing difference on a small 8x8 glyph area should still pass
+        string textRef = Path.Combine(_tempDir, "aa_ref.png");
+        string textCand = Path.Combine(_tempDir, "aa_cand.png");
+        WriteSolidRectPng(textRef, 200, 120, SKColors.White, new SKRectI(16, 16, 24, 24), new SKColor(170, 170, 170));
+        WriteSolidRectPng(textCand, 200, 120, SKColors.White, new SKRectI(16, 16, 24, 24), new SKColor(150, 150, 150));
+
+        var aaScore = CalibrationEvaluator.CompareScene(
+            "neutral_aa_control", "WPF", "WpfWindows", textRef, textCand, layout, layout, minSsim: 0.80, minIoU: 0.85);
+        Assert.True(aaScore.Passed, $"Neutral gray AA variance should PASS calibration: {aaScore.Summary}");
+        Assert.True(aaScore.MaxBlockChromaDeltaE < 0.5, $"Neutral AA chroma deltaE should be ~0, got {aaScore.MaxBlockChromaDeltaE}");
+    }
+
     private static void WriteSolidRectPng(string path, int w, int h, SKColor bg, SKRectI rect, SKColor fg)
     {
         using var surface = SKSurface.Create(new SKImageInfo(w, h, SKColorType.Bgra8888, SKAlphaType.Premul));

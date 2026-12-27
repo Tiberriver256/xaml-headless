@@ -149,8 +149,8 @@ DiagnosticsReport report = VisualDiagnosticsAnalyzer.Analyze(
 
 ### `VisualDiffEngine` and `VisualTriageReportGenerator`
 
-- `VisualDiffEngine.Compare(string expectedPngPath, string actualPngPath, VisualDiffOptions? options = null, string? sideBySideOutputPath = null)`. Computes per-channel deltas with tolerance, changed bounding box, 8x8 windowed luminance SSIM, and optional 3-panel `Expected | Actual | Diff Heatmap` PNG.
-- `VisualTriageReportGenerator.WriteHtmlReport(string outputHtmlPath, string title, IReadOnlyList<TriageReportEntry> entries, IReadOnlyList<LibraryTimeToTestReport>? modelReports = null)`. Emits a self-contained interactive HTML report with embedded PNG data URIs and status filters.
+- `VisualDiffEngine.Compare(string expectedPngPath, string actualPngPath, VisualDiffOptions? options = null, string? sideBySideOutputPath = null)`. Computes per-channel deltas with tolerance, changed bounding box, CIELAB/CIEDE2000 perceptual color difference (`MeanDeltaE`, `MaxBlockDeltaE`, `MaxBlockChromaDeltaE`), color-aware 8x8 windowed SSIM (`Ssim`, alongside `LuminanceSsim`), and optional 3-panel `Expected | Actual | Diff Heatmap` PNG. `VisualDiffOptions` accepts `ChannelTolerance`, `MaxDiffPixelRatio`, `MinSsim`, and optional `MaxMeanDeltaE` / `MaxBlockChromaDeltaE` gates.
+- `VisualTriageReportGenerator.WriteHtmlReport(string outputHtmlPath, string title, IReadOnlyList<TriageReportEntry> entries, IReadOnlyList<LibraryTimeToTestReport>? modelReports = null)`. Emits a self-contained interactive HTML report with embedded PNG data URIs, ColorSSIM/LumSSIM/CIEDE2000 metrics, and status filters.
 
 ### `DesignTokenContract`, `DesignTokenSpecOracle`, and `WcagContrast`
 
@@ -161,7 +161,7 @@ DiagnosticsReport report = VisualDiagnosticsAnalyzer.Analyze(
 ### `CalibrationEvaluator`
 
 - `CalibrationEvaluator.ComputeBoxIoU(...)` and `ComputeLayoutIoU(LayoutNode referenceRoot, LayoutNode candidateRoot, out double meanIoU, out double minIoU)`.
-- `CalibrationEvaluator.CompareScene(...)` and `CompareDirectories(string referenceDir, string candidateDir, string outputDir, double minSsim = 0.85, double minIoU = 0.85)`. Writes `calibration_report.json`, `calibration_report.html`, `calibration_summary.md`, and diff heatmaps.
+- `CalibrationEvaluator.CompareScene(..., double minSsim = 0.85, double minIoU = 0.85, double maxMeanDeltaE = 2.5, double maxBlockChromaDeltaE = 4.0)` and `CompareDirectories(string referenceDir, string candidateDir, string outputDir, double minSsim = 0.85, double minIoU = 0.85, double maxMeanDeltaE = 2.5, double maxBlockChromaDeltaE = 4.0)`. Gates each scene on color-aware SSIM, mean CIEDE2000, max 8x8 block chromaticity CIEDE2000, and mean layout IoU, writing `calibration_report.json`, `calibration_report.html`, `calibration_summary.md`, and diff heatmaps.
 
 ### `CausalProfiler`
 

@@ -33,39 +33,46 @@ When `RawStateSpaceSize <= maxStatesPerComponent`, `ComponentStateMachine.IsExha
 Instead of creating a fresh control per state, `LibraryModelTestRunner` skips self-hosted elements whose `Parent` is already set by their constructor, mounts and renders `s0` once so implicit WPF/MAUI `Style` setters are captured in the baseline state, keeps the live control mounted across transitions (settling both WPF `TimeManager` and MAUI `IAnimationManager` animations via deterministic virtual clocks), optionally drives live `SyntheticInteractionKind` sequences (`PointerOver`, `Pressed`, `Focused`, `KeyActivate`, `Normal`) via `WpfSyntheticInput.Apply` or `MauiSyntheticInput.Apply` when `IncludeSyntheticInteractions = true`, and checks five oracles:
 
 - **`PropertyConformance`.** After every transition, reads back each mutated property from the live instance and flags silently ignored setters or unexpected clobbering while respecting framework-declared WPF `CoerceValueCallback` and MAUI `BindableProperty.CoerceValue` callbacks.
-- **`RoundTripVisualInvariance`.** Runs `s0 -> sK -> s0` on the clean baseline instance before the multi-transition walk, guarding against intentional domain-data side effects (`Value`, `Text`, `DisplayTime`, `Selected*`) and verifying visual determinism via a self-consistency re-render so only genuine dirty-invalidation or visual-state leaks are flagged.
-- **`Commutativity`.** Runs `Set A then Set B` on one live instance and `Set B then Set A` on a second live instance for non-conflicting axis pairs, verifying determinism on pixel divergences and flagging order-dependent setters.
+- **`RoundTripVisualInvariance`.** Runs `s0 -> sK -> s0` on the clean baseline instance before the multi-transition walk, guarding against intentional domain-data side effects (`Value`, `Text`, `DisplayTime`, `Selected*`) and verifying visual determinism via a self-consistency re-render so only genuine dirty-invalidation or visual-state leaks are flagged. Covered `(0, k)` and `(k, 0)` edges and oracle checks are recorded so the subsequent walk does not repeat identical round-trips.
+- **`Commutativity`.** Runs a 3-stage check on non-conflicting axis pairs: an unmounted property commutativity pass (0 renders), a warm live-instance visual commutativity pass reusing the mounted control, and fresh-instance confirmation only when the warm pass diverges.
 - **`RuntimeFault`.** Records any exception thrown by a property setter, visual-state transition, synthetic interaction, render pass, or uncaught `async void` callback instead of dropping errors silently. When baseline `s0` and two consecutive transitions all throw hard render exceptions, the runner short-circuits the unrenderable control cleanly after recording the faults.
 - **`SpecOracle` and `DesignTokenSpecOracle`.** Accepts any `Func<object, ComponentState, RenderArtifact, IReadOnlyList<string>>` callback on `ModelTestOptions`. Use `DesignTokenContract.Load("tokens.json")` with `DesignTokenSpecOracle.CreateMbtSpecOracle(contract)` to validate W3C/Figma `$value` / `$type` tokens (with `{alias}` resolution), dimensions, corner radii, font sizes, and WCAG 2.1 contrast ratios automatically at every state.
 
-### 4. Async-void fault containment and multi-process WPF sharding
+### 4. Async-void fault containment and single-core WPF CPU optimization
 
 Unmodified UI libraries sometimes trigger `async void` property-changed handlers when state properties flip (for example, `UraniumUI.Material.Attachments.BackdropView.SlideToState`). `LibraryModelTestRunner` installs a scoped `CapturingSynchronizationContext` around transitions so uncaught `async void` exceptions are contained and drained into `ModelOracleKind.RuntimeFault` violations instead of terminating the test runner process.
 
-Because WPF uses a single-threaded STA dispatcher per process, `TimeToTestRunner.RunAllLibraries` shards the 5 WPF libraries in Longest Processing Time (LPT) order across persistent worker processes (`--wpf-worker LibA,LibB`) concurrently with in-process MAUI testing, cutting wall-clock Time to test from `51.79 s` sequential to `32.14 s` (`1.6x` faster on 4 vCPUs).
+`TimeToTestRunner.RunAllLibraries` runs all 9 libraries in a single process by default (`parallelWpf: false`) so total processor time stays minimal instead of multiplying CPU work across cold worker processes. Four single-core optimizations cut WPF MBT CPU time from `45.05 s` to `22.69 s` (`-49.6%` CPU) and total 9-library runtime from `51.79 s` wall (`49.60 s` CPU sum) to `26.12 s` wall (`25.88 s` CPU sum):
+
+1. Detaching the headless window's `PlatformWindowTarget` from `MediaContext` (`UnregisterICompositionTarget`) stops `PumpDispatcher()` from running duplicate full-window software raster passes before `RenderTargetBitmap.Render(...)`.
+2. Skipping `LayoutNode` tree materialization in CI hash mode (`WriteLayoutJson: false`) via a zero-allocation `CountVisualTreeNodes` pass eliminates per-render visual tree transform allocations.
+3. Caching warm-host brushes, `Win32HeadlessShim.Configure` state, and strongly typed `TimeManager`/`TestTimingClock` delegates removes per-frame reflection and boxing.
+4. Deduplicating `RoundTripVisualInvariance` edges with `LiveWalk` and running commutativity warm-first avoids 4 cold WPF template mounts per component.
+
+Pass `--parallel-wpf` (and optionally `--workers=N`) when wall-clock latency matters more than total CPU time and you want LPT-ordered multi-process WPF sharding.
 
 ## Running Time to test on all 9 libraries
 
 ```bash
 dotnet build XamlHeadless.slnx -c Release
 dotnet run --project src/XamlHeadless.Verification/XamlHeadless.Verification.csproj -c Release --no-build -- --time-to-test
-# Optional flags: --exhaustive, --sequential-wpf, --workers=2, --violations
+# Optional flags: --exhaustive, --parallel-wpf, --workers=2, --violations
 ```
 
-Measured in `Release` mode on Linux x64 (`.NET 10.0.15`, 4 vCPUs, `360x180` CI hash mode, 12-state and 24-transition cap, LPT-batched multi-process parallel execution):
+Measured in `Release` mode on Linux x64 (`.NET 10.0.15`, 4 vCPUs, `360x180` CI hash mode, 12-state and 24-transition cap, single-process execution):
 
-| Framework | Library | Components (rendered / discovered) | Exhaustive / constructible | States | Live transitions | Oracle checks (passed / total) | Violations | Worker time |
+| Framework | Library | Components (rendered / discovered) | Exhaustive / constructible | States | Live transitions | Oracle checks (passed / total) | Violations | Time to test |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| WPF | WPF-UI `4.3.0` | `65 / 66` | `40 / 65` | `429` | `1,056` | `1,261 / 1,267` | `6` | `7.62 s` |
-| WPF | MaterialDesignInXAML `5.4.0` | `42 / 43` | `27 / 42` | `294` | `717` | `838 / 842` | `4` | `20.08 s` |
-| WPF | MahApps.Metro `3.0.0` | `69 / 78` | `40 / 69` | `512` | `1,076` | `1,583 / 1,584` | `1` | `17.24 s` |
-| WPF | HandyControl `3.5.1` | `118 / 123` | `92 / 118` | `671` | `1,763` | `2,032 / 2,037` | `5` | `24.21 s` |
-| WPF | ModernWpfUI `0.9.6` | `40 / 44` | `24 / 41` | `286` | `718` | `840 / 868` | `28` | `10.39 s` |
-| .NET MAUI | UraniumUI.Material `3.0.0` | `22 / 24` | `11 / 22` | `187` | `469` | `588 / 608` | `20` | `2.42 s` |
-| .NET MAUI | AlohaKit `1.0.100` | `18 / 20` | `13 / 19` | `118` | `302` | `359 / 364` | `5` | `1.19 s` |
-| .NET MAUI | Syncfusion.Maui.Toolkit `1.0.13` | `43 / 55` | `10 / 44` | `454` | `996` | `1,493 / 1,501` | `8` | `4.01 s` |
-| .NET MAUI | CommunityToolkit.Maui `14.2.2` | `8 / 9` | `6 / 8` | `50` | `136` | `149 / 152` | `3` | `392 ms` |
-| **Total** | **9 unmodified libraries** | **`425 / 462`** | **`263 / 428`** | **`3,001`** | **`7,233`** | **`9,143 / 9,223`** | **`80`** | **`32.14 s` wall** |
+| WPF | WPF-UI `4.3.0` | `65 / 66` | `40 / 65` | `429` | `946` | `1,376 / 1,382` | `6` | `3.20 s` |
+| WPF | MaterialDesignInXAML `5.4.0` | `42 / 43` | `27 / 42` | `294` | `649` | `940 / 941` | `1` | `3.70 s` |
+| WPF | MahApps.Metro `3.0.0` | `69 / 78` | `40 / 69` | `512` | `986` | `1,784 / 1,784` | `0` | `4.24 s` |
+| WPF | HandyControl `3.5.1` | `118 / 123` | `92 / 118` | `671` | `1,555` | `2,215 / 2,220` | `5` | `9.20 s` |
+| WPF | ModernWpfUI `0.9.6` | `41 / 44` | `24 / 41` | `297` | `669` | `944 / 973` | `29` | `2.35 s` |
+| .NET MAUI | UraniumUI.Material `3.0.0` | `22 / 24` | `11 / 22` | `187` | `420` | `619 / 643` | `24` | `890 ms` |
+| .NET MAUI | AlohaKit `1.0.100` | `18 / 20` | `13 / 19` | `118` | `270` | `400 / 403` | `3` | `376 ms` |
+| .NET MAUI | Syncfusion.Maui.Toolkit `1.0.13` | `43 / 55` | `10 / 44` | `454` | `915` | `1,661 / 1,670` | `9` | `1.78 s` |
+| .NET MAUI | CommunityToolkit.Maui `14.2.2` | `8 / 9` | `6 / 8` | `50` | `120` | `161 / 164` | `3` | `142 ms` |
+| **Total** | **9 unmodified libraries** | **`426 / 462`** | **`263 / 428`** | **`3,012`** | **`6,530`** | **`10,100 / 10,180`** | **`80`** | **`26.12 s` wall (`25.88 s` CPU)** |
 
 ## Running on your own design system (with W3C tokens and synthetic input)
 

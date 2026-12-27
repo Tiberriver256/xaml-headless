@@ -158,11 +158,13 @@ public static class CliRunner
         if (args.Length < 2 || IsHelpFlag(args[0]))
         {
             stdout.WriteLine("Usage: xaml-headless diff <expected.png> <actual.png> [options]");
-            stdout.WriteLine("  --out, -o          Write 3-panel Expected | Actual | Heatmap PNG");
-            stdout.WriteLine("  --report           Write self-contained HTML triage report");
-            stdout.WriteLine("  --tolerance        Per-channel tolerance 0..255 (default: 0)");
-            stdout.WriteLine("  --min-ssim         Minimum SSIM threshold 0..1 (default: 1.0)");
-            stdout.WriteLine("  --max-diff-ratio   Max allowed changed pixel ratio 0..1 (default: 0.0)");
+            stdout.WriteLine("  --out, -o             Write 3-panel Expected | Actual | Heatmap PNG");
+            stdout.WriteLine("  --report              Write self-contained HTML triage report");
+            stdout.WriteLine("  --tolerance           Per-channel tolerance 0..255 (default: 0)");
+            stdout.WriteLine("  --min-ssim            Minimum color-aware SSIM threshold 0..1 (default: 1.0)");
+            stdout.WriteLine("  --max-diff-ratio      Max allowed changed pixel ratio 0..1 (default: 0.0)");
+            stdout.WriteLine("  --max-mean-delta-e    Optional max mean CIEDE2000 ΔE00");
+            stdout.WriteLine("  --max-chroma-delta-e  Optional max 8x8 block chromaticity ΔE00");
             return args.Length == 0 || IsHelpFlag(args[0]) ? 0 : 1;
         }
 
@@ -183,17 +185,20 @@ public static class CliRunner
         int tolerance = ParseInt(GetOption(opts, "tolerance"), 0);
         double minSsim = ParseDouble(GetOption(opts, "min-ssim"), 1.0);
         double maxDiffRatio = ParseDouble(GetOption(opts, "max-diff-ratio"), 0.0);
+        double? maxMeanDe = GetOption(opts, "max-mean-delta-e") is { } mdeStr && double.TryParse(mdeStr, NumberStyles.Float, CultureInfo.InvariantCulture, out double mde) ? mde : null;
+        double? maxChromaDe = GetOption(opts, "max-chroma-delta-e") is { } cdeStr && double.TryParse(cdeStr, NumberStyles.Float, CultureInfo.InvariantCulture, out double cde) ? cde : null;
         string? diffPngOut = GetOption(opts, "out", "o");
         string? reportHtml = GetOption(opts, "report");
 
-        var diffOpts = new VisualDiffOptions(tolerance, maxDiffRatio, minSsim);
+        var diffOpts = new VisualDiffOptions(tolerance, maxDiffRatio, minSsim, maxMeanDe, maxChromaDe);
         var result = VisualDiffEngine.Compare(expectedPng, actualPng, diffOpts, diffPngOut);
 
         stdout.WriteLine($"Visual Diff: {(result.Passed ? "PASS" : "FAIL")}");
-        stdout.WriteLine($"  Dimensions:  {result.Width}x{result.Height} (match={result.DimensionsMatch})");
-        stdout.WriteLine($"  SSIM:        {result.Ssim:F6} (min {minSsim:F4})");
-        stdout.WriteLine($"  DiffPixels:  {result.DiffPixels}/{result.TotalPixels} ({result.DiffPixelRatio * 100.0:F3}%, max {maxDiffRatio * 100.0:F3}%)");
-        stdout.WriteLine($"  MaxDelta:    {result.MaxChannelDelta} (MAE={result.MeanAbsoluteError:F4})");
+        stdout.WriteLine($"  Dimensions:   {result.Width}x{result.Height} (match={result.DimensionsMatch})");
+        stdout.WriteLine($"  ColorSSIM:    {result.Ssim:F6} (min {minSsim:F4}) | LumSSIM: {result.LuminanceSsim:F6}");
+        stdout.WriteLine($"  CIEDE2000:    Mean={result.MeanDeltaE:F2} | MaxBlock={result.MaxBlockDeltaE:F2} | MaxBlockChroma={result.MaxBlockChromaDeltaE:F2}");
+        stdout.WriteLine($"  DiffPixels:   {result.DiffPixels}/{result.TotalPixels} ({result.DiffPixelRatio * 100.0:F3}%, max {maxDiffRatio * 100.0:F3}%)");
+        stdout.WriteLine($"  MaxDelta:     {result.MaxChannelDelta} (MAE={result.MeanAbsoluteError:F4})");
         if (result.ChangedBounds is { } b)
             stdout.WriteLine($"  ChangedBox:  ({b.MinX},{b.MinY})..({b.MaxX},{b.MaxY}) [{b.Width}x{b.Height}]");
         if (!string.IsNullOrEmpty(result.SideBySidePngPath))
@@ -507,7 +512,7 @@ public static class CliRunner
     {
         if (args.Length < 3 || !string.Equals(args[0], "compare", StringComparison.OrdinalIgnoreCase))
         {
-            stdout.WriteLine("Usage: xaml-headless calibrate compare <referenceDir> <candidateDir> [--out DIR] [--min-ssim 0.85] [--min-iou 0.85]");
+            stdout.WriteLine("Usage: xaml-headless calibrate compare <referenceDir> <candidateDir> [--out DIR] [--min-ssim 0.85] [--min-iou 0.85] [--max-mean-delta-e 2.5] [--max-chroma-delta-e 4.0]");
             return args.Length == 0 || IsHelpFlag(args[0]) ? 0 : 1;
         }
 
@@ -517,8 +522,10 @@ public static class CliRunner
         string outDir = Path.GetFullPath(GetOption(opts, "out", "o") ?? "xaml-headless-calibration");
         double minSsim = ParseDouble(GetOption(opts, "min-ssim"), 0.85);
         double minIoU = ParseDouble(GetOption(opts, "min-iou"), 0.85);
+        double maxMeanDe = ParseDouble(GetOption(opts, "max-mean-delta-e"), 2.5);
+        double maxChromaDe = ParseDouble(GetOption(opts, "max-chroma-delta-e"), 4.0);
 
-        var report = CalibrationEvaluator.CompareDirectories(refDir, candDir, outDir, minSsim, minIoU);
+        var report = CalibrationEvaluator.CompareDirectories(refDir, candDir, outDir, minSsim, minIoU, maxMeanDe, maxChromaDe);
         stdout.WriteLine(CalibrationEvaluator.BuildMarkdownSummary(report));
         stdout.WriteLine($"HTML report: {Path.Combine(outDir, "calibration_report.html")}");
         return report.Passed ? 0 : 1;

@@ -35,22 +35,28 @@ if (args.Length >= 4 && string.Equals(args[0], "--calibrate-compare", StringComp
     string reportDir = Path.GetFullPath(args[3]);
     double minSsim = 0.85;
     double minIoU = 0.85;
+    double maxMeanDeltaE = 2.5;
+    double maxChromaDeltaE = 4.0;
     foreach (var a in args)
     {
         if (a.StartsWith("--min-ssim=", StringComparison.OrdinalIgnoreCase) && double.TryParse(a["--min-ssim=".Length..], out double s))
             minSsim = s;
         if (a.StartsWith("--min-iou=", StringComparison.OrdinalIgnoreCase) && double.TryParse(a["--min-iou=".Length..], out double iou))
             minIoU = iou;
+        if (a.StartsWith("--max-mean-delta-e=", StringComparison.OrdinalIgnoreCase) && double.TryParse(a["--max-mean-delta-e=".Length..], out double mde))
+            maxMeanDeltaE = mde;
+        if (a.StartsWith("--max-chroma-delta-e=", StringComparison.OrdinalIgnoreCase) && double.TryParse(a["--max-chroma-delta-e=".Length..], out double cde))
+            maxChromaDeltaE = cde;
     }
 
-    var report = XamlHeadless.Diagnostics.CalibrationEvaluator.CompareDirectories(refDir, candDir, reportDir, minSsim, minIoU);
+    var report = XamlHeadless.Diagnostics.CalibrationEvaluator.CompareDirectories(refDir, candDir, reportDir, minSsim, minIoU, maxMeanDeltaE, maxChromaDeltaE);
     Console.WriteLine(XamlHeadless.Diagnostics.CalibrationEvaluator.BuildMarkdownSummary(report));
     Console.WriteLine($"Calibration HTML report: {Path.Combine(reportDir, "calibration_report.html")}");
     return report.Passed ? 0 : 1;
 }
 
 bool timeToTestOnly = args.Contains("--time-to-test", StringComparer.OrdinalIgnoreCase);
-bool sequentialWpf = args.Contains("--sequential-wpf", StringComparer.OrdinalIgnoreCase);
+bool parallelWpf = args.Contains("--parallel-wpf", StringComparer.OrdinalIgnoreCase);
 var positionalArgs = args.Where(a => !a.StartsWith("--", StringComparison.Ordinal)).ToArray();
 var outputDir = positionalArgs.Length > 0
     ? Path.GetFullPath(positionalArgs[0])
@@ -69,7 +75,7 @@ if (timeToTestOnly)
         if (a.StartsWith("--workers=", StringComparison.OrdinalIgnoreCase) && int.TryParse(a["--workers=".Length..], out int w))
             workers = w;
     }
-    Console.WriteLine($"Running Stateful Model-Based Testing (Time to Test across 9 Libraries, cap={(maxStates == int.MaxValue ? "exhaustive" : maxStates.ToString())}, mode={(sequentialWpf ? "sequential" : $"multi-process parallel{(workers > 0 ? $" dop={workers}" : "")}")})...");
+    Console.WriteLine($"Running Stateful Model-Based Testing (Time to Test across 9 Libraries, cap={(maxStates == int.MaxValue ? "exhaustive" : maxStates.ToString())}, mode={(parallelWpf ? $"multi-process parallel{(workers > 0 ? $" dop={workers}" : "")}" : "single-process")})...");
     Console.WriteLine($"  {"Library",-24} {"Fw",-10} {"Rend/Disc",9} {"Exh/Built",9} {"States",7} {"LiveTr",7} {"Oracles",11} {"Viol",5} {"Time to Test",13}");
     Console.WriteLine("  " + new string('-', 103));
     object consoleLock = new();
@@ -85,7 +91,7 @@ if (timeToTestOnly)
             Console.WriteLine($"  {r.LibraryName,-24} {r.Framework,-10} {rendDisc,9} {exhBuilt,9} {r.TotalStatesRendered,7} {r.LiveInstanceTransitions,7} {oracles,11} {r.OracleViolationCount,5} {elapsed,13}");
             Console.Out.Flush();
         }
-    }, parallelWpf: !sequentialWpf, maxWpfWorkers: workers);
+    }, parallelWpf: parallelWpf, maxWpfWorkers: workers);
     wallSw.Stop();
     double totalSec = reports.Sum(r => r.TotalElapsedMs) / 1000.0;
     Console.WriteLine($"  => Total: {reports.Sum(r => r.RenderedComponents)}/{reports.Sum(r => r.DiscoveredComponents)} components ({reports.Sum(r => r.ExhaustiveComponents)} exhaustive, {reports.Sum(r => r.BoundedComponents)} bounded), {reports.Sum(r => r.TotalStatesRendered)} states, {reports.Sum(r => r.LiveInstanceTransitions)} live transitions, {reports.Sum(r => r.OracleChecksPassed)}/{reports.Sum(r => r.OracleChecksTotal)} oracle checks passed ({reports.Sum(r => r.OracleViolationCount)} violations) in {wallSw.Elapsed.TotalSeconds:F2}s wall ({totalSec:F2}s CPU sum)");
@@ -186,7 +192,7 @@ var mauiHotMethods = new HashSet<string>(StringComparer.Ordinal)
 };
 var wpfHotMethods = new HashSet<string>(StringComparer.Ordinal)
 {
-    "RenderElementWithTree", "RenderWindowWithTree", "ExtractLayoutTree"
+    "RenderElementWithTree", "RenderElementCore", "RenderWindowWithTree", "ExtractLayoutTree"
 };
 var ilAudits = new List<IlMethodAudit>();
 ilAudits.AddRange(CausalProfiler.AuditAssemblyIl(typeof(XamlHeadless.Maui.HeadlessMauiEngine).Assembly, mauiHotMethods));
@@ -201,9 +207,9 @@ foreach (var a in ilAudits)
 // -------------------------------------------------------------------------
 // PILLAR 5: Reflection-Based Model-Based Testing ("Time to Test" across all 9 Libraries)
 // -------------------------------------------------------------------------
-Console.WriteLine("\n[5/5] Running Stateful Model-Based Testing (Time to Test across 9 Libraries, multi-process parallel)...");
+Console.WriteLine($"\n[5/5] Running Stateful Model-Based Testing (Time to Test across 9 Libraries, {(parallelWpf ? "multi-process parallel" : "single-process")})...");
 var mbtWallSw = Stopwatch.StartNew();
-var timeToTestReports = TimeToTestRunner.RunAllLibraries(tempDir, maxStatesPerComponent: 12, parallelWpf: !sequentialWpf);
+var timeToTestReports = TimeToTestRunner.RunAllLibraries(tempDir, maxStatesPerComponent: 12, parallelWpf: parallelWpf);
 mbtWallSw.Stop();
 Console.WriteLine($"  {"Library",-24} {"Fw",-10} {"Rend/Disc",9} {"Exh/Built",9} {"States",7} {"LiveTr",7} {"Oracles",11} {"Viol",5} {"Time to Test",13}");
 Console.WriteLine("  " + new string('-', 103));

@@ -150,4 +150,28 @@ public sealed class VisualDiffAndTriageTests : IDisposable
         Assert.Contains("SSIM", html);
         Assert.Contains("filterEntries", html);
     }
+
+    [Fact]
+    public void VisualDiffEngine_StrongerRedTintAndIsoLuminantHueSwap_DropColorSsimAndSpikeDeltaE()
+    {
+        // Global +20 red tint on neutral light surface: luminance SSIM was ~0.9998 (blind to color!).
+        string neutral = SaveSolidImage("neutral.png", 96, 64, new SKColor(220, 220, 220));
+        string redTint = SaveSolidImage("red_tint.png", 96, 64, new SKColor(240, 220, 220));
+
+        var tintDiff = VisualDiffEngine.Compare(neutral, redTint, new VisualDiffOptions(ChannelTolerance: 6, MaxDiffPixelRatio: 1.0, MinSsim: 0.80));
+        Assert.False(tintDiff.Passed);
+        Assert.True(tintDiff.Ssim < 0.80, $"Expected Color-aware SSIM < 0.80 for +20R tint, got {tintDiff.Ssim}");
+        Assert.True(tintDiff.MeanDeltaE > 5.0, $"Expected MeanDeltaE > 5.0 for +20R tint, got {tintDiff.MeanDeltaE}");
+        Assert.True(tintDiff.MaxBlockChromaDeltaE > 5.0, $"Expected MaxBlockChromaDeltaE > 5.0, got {tintDiff.MaxBlockChromaDeltaE}");
+
+        // Equal-luminance hue swap (#2563EB blue -> #C83B2B red): luminance SSIM was ~0.9964!
+        string blue = SaveSolidImage("blue.png", 96, 64, new SKColor(37, 99, 235));
+        string red = SaveSolidImage("red.png", 96, 64, new SKColor(200, 59, 43));
+
+        var swapDiff = VisualDiffEngine.Compare(blue, red, new VisualDiffOptions(ChannelTolerance: 6, MaxDiffPixelRatio: 1.0, MinSsim: 0.80));
+        Assert.False(swapDiff.Passed);
+        Assert.True(swapDiff.Ssim < 0.25, $"Expected Color-aware SSIM < 0.25 for iso-luminant blue->red swap, got {swapDiff.Ssim}");
+        Assert.True(swapDiff.MeanDeltaE > 30.0, $"Expected MeanDeltaE > 30.0, got {swapDiff.MeanDeltaE}");
+    }
 }
+

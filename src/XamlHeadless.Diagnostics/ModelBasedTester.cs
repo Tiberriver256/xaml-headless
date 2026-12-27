@@ -900,26 +900,48 @@ public static class LibraryModelTestRunner
                     RunSpecOracle(opts.SpecOracle, liveInstance, state0, art0, type.Name, "Init(s0)", compViolations, ref propPassed, ref propTotal);
 
                 int consecutiveRenderFaults = baselineSha is null ? 1 : 0;
+                var liveAssignments = new Dictionary<string, object?>(state0.Assignments, StringComparer.Ordinal);
+                var coveredEdges = new HashSet<(int, int)>();
+                int transitionsTaken = 0;
 
                 {
-                    var liveAssignments = new Dictionary<string, object?>(state0.Assignments, StringComparer.Ordinal);
-
                     // Step 2: Round-trip visual invariance oracle (s0 -> sK -> s0) on the CLEAN baseline instance
                     // before the multi-transition walk can leave unrelated non-axis side effects on the instance.
+                    // Record covered states and edges so Step 3 does not redundantly re-render the same transitions.
                     if (opts.CheckRoundTripVisualInvariance && baselineSha is not null && machine.States.Count > 1 && opts.MaxRoundTripChecksPerComponent > 0)
                     {
                         string currentBaselineSha = baselineSha;
                         var baselineDataProps = CaptureObservableDataProperties(liveInstance);
                         int checksRun = 0;
-                        for (int sIdx = 1; sIdx < machine.States.Count && checksRun < opts.MaxRoundTripChecksPerComponent; sIdx++)
+                        bool componentNonDeterministic = false;
+                        for (int sIdx = 1; sIdx < machine.States.Count && checksRun < opts.MaxRoundTripChecksPerComponent && !componentNonDeterministic; sIdx++)
                         {
                             var target = machine.States[sIdx];
-                            var toApplied = ApplyStateDelta(liveInstance, axisByName, liveAssignments, target.Assignments, applyVisualState, type.Name, target.Id, $"RoundTripSeek(s{target.Id})", compViolations, ref propTotal);
+                            string toTrigger = $"RoundTripSeek(s{target.Id})";
+                            var toApplied = ApplyStateDelta(liveInstance, axisByName, liveAssignments, target.Assignments, applyVisualState, type.Name, target.Id, toTrigger, compViolations, ref propTotal);
                             if (toApplied.Count > 0)
-                                _ = TryRender(liveInstance, target, $"{type.Name}_rt_to_s{target.Id}", renderState, out _, out _);
+                            {
+                                compLiveTransitions++;
+                                totalLiveTransitions++;
+                                if (TryRender(liveInstance, target, $"{type.Name}_rt_to_s{target.Id}", renderState, out var toArt, out _))
+                                {
+                                    renderedStateIds.Add(target.Id);
+                                    compTransitions++;
+                                    totalTransitions++;
+                                    transitionsTaken++;
+                                    coveredEdges.Add((0, target.Id));
+                                    string toSha = toArt.PixelSha256!;
+                                    compDigests.Add(toSha);
+                                    globalDigests.Add(toSha);
+                                    if (opts.CheckPropertyConformance)
+                                        VerifyPropertyConformance(liveInstance, type, type.Name, target, toTrigger, toApplied, compViolations, ref propPassed, ref propTotal);
+                                    RunSpecOracle(opts.SpecOracle, liveInstance, target, toArt, type.Name, toTrigger, compViolations, ref propPassed, ref propTotal);
+                                }
+                            }
 
                             // Transition back to baseline s0 on the SAME live instance
-                            ApplyStateDelta(liveInstance, axisByName, liveAssignments, state0.Assignments, applyVisualState, type.Name, 0, $"RoundTripReturn(s{target.Id}->s0)", compViolations, ref propTotal);
+                            string backTrigger = $"RoundTripReturn(s{target.Id}->s0)";
+                            var backApplied = ApplyStateDelta(liveInstance, axisByName, liveAssignments, state0.Assignments, applyVisualState, type.Name, 0, backTrigger, compViolations, ref propTotal);
                             DrainAsyncFaults(capturingSyncCtx, type.Name, target.Id, $"RoundTrip(s0->{target.Label}->s0)", compViolations, ref propTotal);
                             compLiveTransitions++;
                             totalLiveTransitions++;
@@ -927,6 +949,13 @@ public static class LibraryModelTestRunner
                             if (TryRender(liveInstance, state0, $"{type.Name}_rt_back_s{target.Id}", renderState, out var backArt, out _))
                             {
                                 checksRun++;
+                                compTransitions++;
+                                totalTransitions++;
+                                transitionsTaken++;
+                                coveredEdges.Add((target.Id, 0));
+                                if (opts.CheckPropertyConformance && backApplied.Count > 0)
+                                    VerifyPropertyConformance(liveInstance, type, type.Name, state0, backTrigger, backApplied, compViolations, ref propPassed, ref propTotal);
+
                                 if (string.Equals(backArt.PixelSha256, currentBaselineSha, StringComparison.Ordinal))
                                 {
                                     rtTotal++;
@@ -951,6 +980,7 @@ public static class LibraryModelTestRunner
                                         && !string.Equals(stabArt.PixelSha256, backArt.PixelSha256, StringComparison.Ordinal))
                                     {
                                         currentBaselineSha = stabArt.PixelSha256!;
+                                        componentNonDeterministic = true;
                                         continue;
                                     }
 
@@ -966,13 +996,14 @@ public static class LibraryModelTestRunner
                         }
                     }
 
-                    // Step 3: Walk planned transitions on the SAME live instance (respecting MaxTransitionsPerComponent)
+                    // Step 3: Walk remaining planned transitions on the SAME live instance (respecting MaxTransitionsPerComponent)
                     int stepIdx = 0;
-                    int transitionsTaken = 0;
                     foreach (var tr in machine.Transitions)
                     {
                         if (transitionsTaken >= opts.MaxTransitionsPerComponent)
                             break;
+                        if (coveredEdges.Contains((tr.FromStateId, tr.ToStateId)))
+                            continue;
                         transitionsTaken++;
                         stepIdx++;
                         var fromState = machine.States[tr.FromStateId];
@@ -1109,7 +1140,8 @@ public static class LibraryModelTestRunner
                                 continue;
 
                             if (!TryRunCommutativityPair(
-                                    type, axA, axB, state0,
+                                    type, liveInstance, axisByName, liveAssignments, applyVisualState,
+                                    axA, axB, state0,
                                     renderState, prepareInstance,
                                     out bool commMatch, out string? mismatchDetail))
                                 continue;
@@ -1496,6 +1528,10 @@ public static class LibraryModelTestRunner
 
     private static bool TryRunCommutativityPair(
         Type type,
+        object liveInstance,
+        IReadOnlyDictionary<string, StateAxis> axisByName,
+        Dictionary<string, object?> liveAssignments,
+        Action<object, string>? applyVisualState,
         StateAxis axA,
         StateAxis axB,
         ComponentState baseline,
@@ -1506,29 +1542,9 @@ public static class LibraryModelTestRunner
     {
         match = true;
         detail = null;
-        if (!TryCreateInstance(type, out var instAB, out _)
-            || !TryCreateInstance(type, out var instBA, out _)
-            || instAB is null || instBA is null)
-            return false;
-
-        prepareInstance?.Invoke(instAB);
-        prepareInstance?.Invoke(instBA);
 
         var valA = axA.Values[1];
         var valB = axB.Values[1];
-        try
-        {
-            axA.Property!.SetValue(instAB, valA);
-            axB.Property!.SetValue(instAB, valB);
-
-            axB.Property!.SetValue(instBA, valB);
-            axA.Property!.SetValue(instBA, valA);
-        }
-        catch
-        {
-            return false;
-        }
-
         var merged = new Dictionary<string, object?>(baseline.Assignments, StringComparer.Ordinal)
         {
             [axA.Name] = valA,
@@ -1536,6 +1552,96 @@ public static class LibraryModelTestRunner
         };
         var statePair = new ComponentState(-1, $"{axA.Name}+{axB.Name}", merged);
 
+        // Stage 1 (zero renders, ~0.02ms): verify pre-mount property commutativity on fresh instances
+        // so order-dependent setters (e.g. DropDownButton, AutoSuggestBox, PopupBox) are caught without cold mounts.
+        object? instAB = null;
+        object? instBA = null;
+        if (TryCreateInstance(type, out var freshAB, out _)
+            && TryCreateInstance(type, out var freshBA, out _)
+            && freshAB is not null && freshBA is not null)
+        {
+            prepareInstance?.Invoke(freshAB);
+            prepareInstance?.Invoke(freshBA);
+            try
+            {
+                axA.Property!.SetValue(freshAB, valA);
+                axB.Property!.SetValue(freshAB, valB);
+
+                axB.Property!.SetValue(freshBA, valB);
+                axA.Property!.SetValue(freshBA, valA);
+
+                object? preA1 = axA.Property.GetValue(freshAB);
+                object? preB1 = axB.Property.GetValue(freshAB);
+                object? preA2 = axA.Property.GetValue(freshBA);
+                object? preB2 = axB.Property.GetValue(freshBA);
+
+                if (!Equals(preA1, preA2) || !Equals(preB1, preB2))
+                {
+                    match = false;
+                    detail = $"Property state diverged: AB=({axA.Name}:{FmtVal(preA1)},{axB.Name}:{FmtVal(preB1)}) vs BA=({axA.Name}:{FmtVal(preA2)},{axB.Name}:{FmtVal(preB2)})";
+                    return true;
+                }
+
+                instAB = freshAB;
+                instBA = freshBA;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+        else
+        {
+            return false;
+        }
+
+        // Stage 2 (warm renders, zero cold mounts): evaluate visual commutativity on the already-mounted liveInstance.
+        bool warmDiverged = false;
+        var dummyViolations = new List<ModelOracleViolation>();
+        int dummyTotal = 0;
+
+        try
+        {
+            // Path 1 on warm liveInstance: reset to s0 -> Set A -> Set B -> render
+            ApplyStateDelta(liveInstance, axisByName, liveAssignments, baseline.Assignments, applyVisualState, type.Name, 0, "CommResetAB", dummyViolations, ref dummyTotal);
+            axA.Property!.SetValue(liveInstance, valA);
+            liveAssignments[axA.Name] = valA;
+            axB.Property!.SetValue(liveInstance, valB);
+            liveAssignments[axB.Name] = valB;
+
+            object? warmA1 = axA.Property.GetValue(liveInstance);
+            object? warmB1 = axB.Property.GetValue(liveInstance);
+            bool renderedAB = TryRender(liveInstance, statePair, $"{type.Name}_comm_warm_ab", renderState, out var warmArtAB, out _);
+
+            // Path 2 on warm liveInstance: reset to s0 -> Set B -> Set A -> render
+            ApplyStateDelta(liveInstance, axisByName, liveAssignments, baseline.Assignments, applyVisualState, type.Name, 0, "CommResetBA", dummyViolations, ref dummyTotal);
+            axB.Property!.SetValue(liveInstance, valB);
+            liveAssignments[axB.Name] = valB;
+            axA.Property!.SetValue(liveInstance, valA);
+            liveAssignments[axA.Name] = valA;
+
+            object? warmA2 = axA.Property.GetValue(liveInstance);
+            object? warmB2 = axB.Property.GetValue(liveInstance);
+            bool renderedBA = TryRender(liveInstance, statePair, $"{type.Name}_comm_warm_ba", renderState, out var warmArtBA, out _);
+
+            if (!renderedAB || !renderedBA
+                || !Equals(warmA1, warmA2)
+                || !Equals(warmB1, warmB2)
+                || !string.Equals(warmArtAB.PixelSha256, warmArtBA.PixelSha256, StringComparison.Ordinal))
+            {
+                warmDiverged = true;
+            }
+        }
+        catch
+        {
+            warmDiverged = true;
+        }
+
+        if (!warmDiverged)
+            return true;
+
+        // Stage 3 (rare fallback only on warm divergence): render the clean fresh instances from Stage 1
+        // to separate genuine order-dependence from residual state on liveInstance.
         if (!TryRender(instAB, statePair, $"{type.Name}_comm_ab", renderState, out var artAB, out _)
             || !TryRender(instBA, statePair, $"{type.Name}_comm_ba", renderState, out var artBA, out _))
             return false;
