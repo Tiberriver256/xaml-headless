@@ -1,0 +1,18 @@
+<Project>
+  <PropertyGroup>
+    <Version>1.0.0-preview.1</Version>
+    <Authors>Tiberriver256</Authors>
+    <Company>xaml-headless</Company>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageProjectUrl>https://github.com/Tiberriver256/xaml-headless</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/Tiberriver256/xaml-headless</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageTags>xaml;wpf;maui;headless;testing;skia;linux;mbt;visual-regression</PackageTags>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PublishRepositoryUrl>true</PublishRepositoryUrl>
+  </PropertyGroup>
+
+  <ItemGroup Condition="'$(IsPackable)' != 'false'">
+    <None Include="$(MSBuildThisFileDirectory)README.md" Pack="true" PackagePath="\" Visible="false" />
+  </ItemGroup>
+</Project>

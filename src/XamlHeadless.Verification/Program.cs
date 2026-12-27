@@ -1,10 +1,56 @@
+using System.Diagnostics;
 using System.IO;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using XamlHeadless.Core;
 using XamlHeadless.Verification;
 
+if (args.Length >= 5 && string.Equals(args[0], "--wpf-worker", StringComparison.OrdinalIgnoreCase))
+{
+    var libNames = args[1].Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+    int workerMaxStates = int.Parse(args[2]);
+    string outJsonPath = args[3];
+    string workerTempDir = args[4];
+    var workerReports = TimeToTestRunner.RunWpfLibraryBatch(libNames, workerTempDir, workerMaxStates);
+    Directory.CreateDirectory(Path.GetDirectoryName(outJsonPath)!);
+    File.WriteAllText(outJsonPath, JsonSerializer.Serialize(workerReports));
+    return 0;
+}
+
+if (args.Length >= 2 && string.Equals(args[0], "--calibrate-export", StringComparison.OrdinalIgnoreCase))
+{
+    string exportDir = Path.GetFullPath(args[1]);
+    bool wpfOnly = args.Contains("--wpf-only", StringComparer.OrdinalIgnoreCase);
+    var manifest = CalibrationSuiteRunner.ExportLinuxHeadless(exportDir, includeMaui: !wpfOnly);
+    Console.WriteLine($"Exported {manifest.Scenes.Count} Linux headless calibration scenes to {exportDir}");
+    foreach (var s in manifest.Scenes)
+        Console.WriteLine($"  - {s.SceneId,-34} {s.Framework,-10} {s.Width}x{s.Height}@{s.DpiScale:F1}x sha256={s.PixelSha256[..Math.Min(12, s.PixelSha256.Length)]}");
+    return 0;
+}
+
+if (args.Length >= 4 && string.Equals(args[0], "--calibrate-compare", StringComparison.OrdinalIgnoreCase))
+{
+    string refDir = Path.GetFullPath(args[1]);
+    string candDir = Path.GetFullPath(args[2]);
+    string reportDir = Path.GetFullPath(args[3]);
+    double minSsim = 0.85;
+    double minIoU = 0.85;
+    foreach (var a in args)
+    {
+        if (a.StartsWith("--min-ssim=", StringComparison.OrdinalIgnoreCase) && double.TryParse(a["--min-ssim=".Length..], out double s))
+            minSsim = s;
+        if (a.StartsWith("--min-iou=", StringComparison.OrdinalIgnoreCase) && double.TryParse(a["--min-iou=".Length..], out double iou))
+            minIoU = iou;
+    }
+
+    var report = XamlHeadless.Diagnostics.CalibrationEvaluator.CompareDirectories(refDir, candDir, reportDir, minSsim, minIoU);
+    Console.WriteLine(XamlHeadless.Diagnostics.CalibrationEvaluator.BuildMarkdownSummary(report));
+    Console.WriteLine($"Calibration HTML report: {Path.Combine(reportDir, "calibration_report.html")}");
+    return report.Passed ? 0 : 1;
+}
+
 bool timeToTestOnly = args.Contains("--time-to-test", StringComparer.OrdinalIgnoreCase);
+bool sequentialWpf = args.Contains("--sequential-wpf", StringComparer.OrdinalIgnoreCase);
 var positionalArgs = args.Where(a => !a.StartsWith("--", StringComparison.Ordinal)).ToArray();
 var outputDir = positionalArgs.Length > 0
     ? Path.GetFullPath(positionalArgs[0])
@@ -16,20 +62,46 @@ Directory.CreateDirectory(tempDir);
 if (timeToTestOnly)
 {
     int maxStates = args.Contains("--exhaustive", StringComparer.OrdinalIgnoreCase) ? int.MaxValue : 12;
-    Console.WriteLine($"Running Stateful Model-Based Testing (Time to Test across 9 Libraries, cap={(maxStates == int.MaxValue ? "exhaustive" : maxStates.ToString())})...");
+    bool dumpViolations = args.Contains("--violations", StringComparer.OrdinalIgnoreCase);
+    int workers = 0;
+    foreach (var a in args)
+    {
+        if (a.StartsWith("--workers=", StringComparison.OrdinalIgnoreCase) && int.TryParse(a["--workers=".Length..], out int w))
+            workers = w;
+    }
+    Console.WriteLine($"Running Stateful Model-Based Testing (Time to Test across 9 Libraries, cap={(maxStates == int.MaxValue ? "exhaustive" : maxStates.ToString())}, mode={(sequentialWpf ? "sequential" : $"multi-process parallel{(workers > 0 ? $" dop={workers}" : "")}")})...");
     Console.WriteLine($"  {"Library",-24} {"Fw",-10} {"Rend/Disc",9} {"Exh/Built",9} {"States",7} {"LiveTr",7} {"Oracles",11} {"Viol",5} {"Time to Test",13}");
     Console.WriteLine("  " + new string('-', 103));
+    object consoleLock = new();
+    var wallSw = Stopwatch.StartNew();
     var reports = TimeToTestRunner.RunAllLibraries(tempDir, maxStatesPerComponent: maxStates, onLibraryCompleted: r =>
     {
         string elapsed = r.TotalElapsedMs >= 1000 ? $"{r.TotalElapsedMs / 1000.0:F2}s" : $"{r.TotalElapsedMs:F0}ms";
         string rendDisc = $"{r.RenderedComponents}/{r.DiscoveredComponents}";
         string exhBuilt = $"{r.ExhaustiveComponents}/{r.ConstructibleComponents}";
         string oracles = $"{r.OracleChecksPassed}/{r.OracleChecksTotal}";
-        Console.WriteLine($"  {r.LibraryName,-24} {r.Framework,-10} {rendDisc,9} {exhBuilt,9} {r.TotalStatesRendered,7} {r.LiveInstanceTransitions,7} {oracles,11} {r.OracleViolationCount,5} {elapsed,13}");
-        Console.Out.Flush();
-    });
+        lock (consoleLock)
+        {
+            Console.WriteLine($"  {r.LibraryName,-24} {r.Framework,-10} {rendDisc,9} {exhBuilt,9} {r.TotalStatesRendered,7} {r.LiveInstanceTransitions,7} {oracles,11} {r.OracleViolationCount,5} {elapsed,13}");
+            Console.Out.Flush();
+        }
+    }, parallelWpf: !sequentialWpf, maxWpfWorkers: workers);
+    wallSw.Stop();
     double totalSec = reports.Sum(r => r.TotalElapsedMs) / 1000.0;
-    Console.WriteLine($"  => Total: {reports.Sum(r => r.RenderedComponents)}/{reports.Sum(r => r.DiscoveredComponents)} components ({reports.Sum(r => r.ExhaustiveComponents)} exhaustive, {reports.Sum(r => r.BoundedComponents)} bounded), {reports.Sum(r => r.TotalStatesRendered)} states, {reports.Sum(r => r.LiveInstanceTransitions)} live transitions, {reports.Sum(r => r.OracleChecksPassed)}/{reports.Sum(r => r.OracleChecksTotal)} oracle checks passed ({reports.Sum(r => r.OracleViolationCount)} violations) in {totalSec:F2}s");
+    Console.WriteLine($"  => Total: {reports.Sum(r => r.RenderedComponents)}/{reports.Sum(r => r.DiscoveredComponents)} components ({reports.Sum(r => r.ExhaustiveComponents)} exhaustive, {reports.Sum(r => r.BoundedComponents)} bounded), {reports.Sum(r => r.TotalStatesRendered)} states, {reports.Sum(r => r.LiveInstanceTransitions)} live transitions, {reports.Sum(r => r.OracleChecksPassed)}/{reports.Sum(r => r.OracleChecksTotal)} oracle checks passed ({reports.Sum(r => r.OracleViolationCount)} violations) in {wallSw.Elapsed.TotalSeconds:F2}s wall ({totalSec:F2}s CPU sum)");
+    if (dumpViolations)
+    {
+        Console.WriteLine("\n  Oracle Violations Breakdown:");
+        foreach (var lib in reports)
+        {
+            foreach (var comp in lib.Components)
+            {
+                if (comp.Violations is null) continue;
+                foreach (var v in comp.Violations)
+                    Console.WriteLine($"    [{lib.LibraryName}] {comp.ComponentName} | {v.Kind} | {v.Transition} | {v.Message}");
+            }
+        }
+    }
     return reports.All(r => r.RenderedComponents > 0) ? 0 : 1;
 }
 
@@ -129,8 +201,10 @@ foreach (var a in ilAudits)
 // -------------------------------------------------------------------------
 // PILLAR 5: Reflection-Based Model-Based Testing ("Time to Test" across all 9 Libraries)
 // -------------------------------------------------------------------------
-Console.WriteLine("\n[5/5] Running Stateful Model-Based Testing (Time to Test across 9 Libraries)...");
-var timeToTestReports = TimeToTestRunner.RunAllLibraries(tempDir, maxStatesPerComponent: 12);
+Console.WriteLine("\n[5/5] Running Stateful Model-Based Testing (Time to Test across 9 Libraries, multi-process parallel)...");
+var mbtWallSw = Stopwatch.StartNew();
+var timeToTestReports = TimeToTestRunner.RunAllLibraries(tempDir, maxStatesPerComponent: 12, parallelWpf: !sequentialWpf);
+mbtWallSw.Stop();
 Console.WriteLine($"  {"Library",-24} {"Fw",-10} {"Rend/Disc",9} {"Exh/Built",9} {"States",7} {"LiveTr",7} {"Oracles",11} {"Viol",5} {"Time to Test",13}");
 Console.WriteLine("  " + new string('-', 103));
 foreach (var r in timeToTestReports)
@@ -142,7 +216,8 @@ foreach (var r in timeToTestReports)
     Console.WriteLine($"  {r.LibraryName,-24} {r.Framework,-10} {rendDisc,9} {exhBuilt,9} {r.TotalStatesRendered,7} {r.LiveInstanceTransitions,7} {oracles,11} {r.OracleViolationCount,5} {elapsed,13}");
 }
 double totalMbtSec = timeToTestReports.Sum(r => r.TotalElapsedMs) / 1000.0;
-Console.WriteLine($"  => Total: {timeToTestReports.Sum(r => r.RenderedComponents)}/{timeToTestReports.Sum(r => r.DiscoveredComponents)} components ({timeToTestReports.Sum(r => r.ExhaustiveComponents)} exhaustive, {timeToTestReports.Sum(r => r.BoundedComponents)} bounded), {timeToTestReports.Sum(r => r.TotalStatesRendered)} states, {timeToTestReports.Sum(r => r.LiveInstanceTransitions)} live transitions, {timeToTestReports.Sum(r => r.OracleChecksPassed)}/{timeToTestReports.Sum(r => r.OracleChecksTotal)} oracle checks passed ({timeToTestReports.Sum(r => r.OracleViolationCount)} violations) in {totalMbtSec:F2}s");
+double wallMbtSec = mbtWallSw.Elapsed.TotalSeconds;
+Console.WriteLine($"  => Total: {timeToTestReports.Sum(r => r.RenderedComponents)}/{timeToTestReports.Sum(r => r.DiscoveredComponents)} components ({timeToTestReports.Sum(r => r.ExhaustiveComponents)} exhaustive, {timeToTestReports.Sum(r => r.BoundedComponents)} bounded), {timeToTestReports.Sum(r => r.TotalStatesRendered)} states, {timeToTestReports.Sum(r => r.LiveInstanceTransitions)} live transitions, {timeToTestReports.Sum(r => r.OracleChecksPassed)}/{timeToTestReports.Sum(r => r.OracleChecksTotal)} oracle checks passed ({timeToTestReports.Sum(r => r.OracleViolationCount)} violations) in {wallMbtSec:F2}s wall ({totalMbtSec:F2}s CPU sum)");
 
 // Save structured JSON report
 var reportPayload = new

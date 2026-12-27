@@ -3,5 +3,6 @@
     <TargetFramework>net10.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
+    <Description>Core render contracts, layout tree serialization, SHA-256 snapshot lockfile, and shared calibration scene definitions for headless WPF and .NET MAUI rendering.</Description>
   </PropertyGroup>
 </Project>

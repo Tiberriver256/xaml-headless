@@ -17,6 +17,15 @@ public enum PlatformProfileKind
     MauiIos
 }
 
+public enum SyntheticInteractionKind
+{
+    Normal,
+    PointerOver,
+    Pressed,
+    Focused,
+    KeyActivate
+}
+
 public sealed record HeadlessRenderOptions(
     int Width = 1000,
     int Height = 720,

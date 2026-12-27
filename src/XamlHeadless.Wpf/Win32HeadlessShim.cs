@@ -182,10 +182,13 @@ public static class Win32HeadlessShim
 
     private static string? FindShimLibrary()
     {
+        string asmDir = Path.GetDirectoryName(typeof(Win32HeadlessShim).Assembly.Location) ?? string.Empty;
         string[] candidates =
         [
             Path.Combine(AppContext.BaseDirectory, ShimLibName),
-            Path.Combine(Path.GetDirectoryName(typeof(Win32HeadlessShim).Assembly.Location) ?? "", ShimLibName),
+            Path.Combine(AppContext.BaseDirectory, "runtimes", "linux-x64", "native", ShimLibName),
+            Path.Combine(asmDir, ShimLibName),
+            Path.Combine(asmDir, "runtimes", "linux-x64", "native", ShimLibName),
             Path.Combine(AppContext.BaseDirectory, "Native", ShimLibName)
         ];
         foreach (var c in candidates)

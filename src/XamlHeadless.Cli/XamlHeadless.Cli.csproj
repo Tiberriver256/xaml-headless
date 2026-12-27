@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <PackAsTool>true</PackAsTool>
+    <ToolCommandName>xaml-headless</ToolCommandName>
+    <PackageId>XamlHeadless.Cli</PackageId>
+    <Description>Drop-in dotnet CLI tool for headless WPF and .NET MAUI rendering, perceptual SSIM visual diffing, HTML triage reports, W3C/Figma design-token WCAG validation, cross-OS calibration, and stateful model-based testing on Linux.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../XamlHeadless.Core/XamlHeadless.Core.csproj" />
+    <ProjectReference Include="../XamlHeadless.Diagnostics/XamlHeadless.Diagnostics.csproj" />
+    <ProjectReference Include="../XamlHeadless.Maui/XamlHeadless.Maui.csproj" />
+    <ProjectReference Include="../XamlHeadless.Wpf/XamlHeadless.Wpf.csproj" />
+  </ItemGroup>
+</Project>

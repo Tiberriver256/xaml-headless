@@ -1,3 +1,4 @@
+using System.IO;
 using System.Reflection;
 using System.Windows;
 using System.Windows.Controls;
@@ -18,11 +19,30 @@ public static class TimeToTestRunner
     public static List<LibraryTimeToTestReport> RunAllLibraries(
         string tempDir,
         int maxStatesPerComponent = 12,
-        Action<LibraryTimeToTestReport>? onLibraryCompleted = null)
+        Action<LibraryTimeToTestReport>? onLibraryCompleted = null,
+        bool parallelWpf = true,
+        int maxWpfWorkers = 0)
     {
         var reports = new List<LibraryTimeToTestReport>(9);
-        reports.AddRange(RunAllMauiLibraries(tempDir, maxStatesPerComponent, onLibraryCompleted));
-        reports.AddRange(RunAllWpfLibraries(tempDir, maxStatesPerComponent, onLibraryCompleted));
+        if (!parallelWpf)
+        {
+            reports.AddRange(RunAllMauiLibraries(tempDir, maxStatesPerComponent, onLibraryCompleted));
+            reports.AddRange(RunAllWpfLibraries(tempDir, maxStatesPerComponent, onLibraryCompleted));
+            return reports;
+        }
+
+        // Reserve one core for in-process MAUI so total active workers stay within vCPU count
+        int effectiveWpfDop = maxWpfWorkers > 0
+            ? maxWpfWorkers
+            : Math.Max(1, Math.Min(Math.Max(2, Environment.ProcessorCount - 1), WpfLibraries.Length));
+
+        // Run MAUI in-process concurrently while isolated WPF worker processes run across CPU cores
+        var mauiTask = Task.Run(() => RunAllMauiLibraries(tempDir, maxStatesPerComponent, onLibraryCompleted));
+        var wpfReports = RunAllWpfLibrariesParallel(tempDir, maxStatesPerComponent, maxDegreeOfParallelism: effectiveWpfDop, onLibraryCompleted: onLibraryCompleted);
+        var mauiReports = mauiTask.GetAwaiter().GetResult();
+
+        reports.AddRange(mauiReports);
+        reports.AddRange(wpfReports);
         return reports;
     }
 
@@ -85,7 +105,12 @@ public static class TimeToTestRunner
                     TrySetStringProp(instance, "Title", "Title");
                     TrySetStringProp(instance, "Placeholder", "Input");
                 },
-                testOptions: modelOptions);
+                testOptions: modelOptions,
+                applyInteraction: (instance, kind) =>
+                {
+                    if (instance is VisualElement ve)
+                        MauiSyntheticInput.Apply(ve, kind);
+                });
 
             reports.Add(report);
             onLibraryCompleted?.Invoke(report);
@@ -94,73 +119,237 @@ public static class TimeToTestRunner
         return reports;
     }
 
+    // Ordered largest-first (Longest Processing Time) to minimize parallel makespan
+    private static readonly (string Name, Assembly Asm, Action<HeadlessWpfEngine> LoadResources)[] WpfLibraries =
+    [
+        ("HandyControl", typeof(HandyControl.Controls.Tag).Assembly, LoadHandyLight),
+        ("MahApps.Metro", typeof(MahApps.Metro.Controls.ToggleSwitch).Assembly, LoadMahAppsLight),
+        ("MaterialDesignInXAML", typeof(MaterialDesignThemes.Wpf.Card).Assembly, LoadMaterialLight),
+        ("WPF-UI", typeof(global::Wpf.Ui.Controls.Button).Assembly, LoadWpfUiLight),
+        ("ModernWpfUI", typeof(ModernWpf.Controls.ToggleSwitch).Assembly, LoadModernWpfLight),
+    ];
+
+    public static LibraryTimeToTestReport RunSingleWpfLibrary(
+        string libraryName,
+        string tempDir,
+        int maxStatesPerComponent = 12)
+        => RunWpfLibraryBatch([libraryName], tempDir, maxStatesPerComponent)[0];
+
+    public static List<LibraryTimeToTestReport> RunWpfLibraryBatch(
+        IReadOnlyList<string> libraryNames,
+        string tempDir,
+        int maxStatesPerComponent = 12)
+    {
+        Directory.CreateDirectory(tempDir);
+        var options = HeadlessRenderOptions.ForWpf(360, 180, 1.0, TargetTheme.Light).InCiHashMode();
+        var modelOptions = CreateModelTestOptions(maxStatesPerComponent);
+        var results = new List<LibraryTimeToTestReport>(libraryNames.Count);
+
+        using var engine = new HeadlessWpfEngine();
+        _ = engine.RenderElement("Warmup", "Warmup", new System.Windows.Controls.Button { Content = "Warmup" }, options, tempDir);
+
+        foreach (var libraryName in libraryNames)
+        {
+            var entry = WpfLibraries.FirstOrDefault(l => string.Equals(l.Name, libraryName, StringComparison.OrdinalIgnoreCase));
+            if (entry.Asm is null)
+                throw new ArgumentException($"Unknown WPF library '{libraryName}'.", nameof(libraryNames));
+
+            results.Add(RunWpfLibraryCore(engine, entry.Name, entry.Asm, entry.LoadResources, options, modelOptions, maxStatesPerComponent, tempDir));
+        }
+
+        return results;
+    }
+
+    public static List<LibraryTimeToTestReport> RunAllWpfLibrariesParallel(
+        string tempDir,
+        int maxStatesPerComponent = 12,
+        int maxDegreeOfParallelism = 0,
+        Action<LibraryTimeToTestReport>? onLibraryCompleted = null)
+    {
+        string? entryDll = Assembly.GetEntryAssembly()?.Location;
+        if (entryDll is not { Length: > 0 } validEntryDll || !File.Exists(validEntryDll) || !validEntryDll.EndsWith("XamlHeadless.Verification.dll", StringComparison.OrdinalIgnoreCase))
+            return RunAllWpfLibraries(tempDir, maxStatesPerComponent, onLibraryCompleted);
+
+        int workerCount = maxDegreeOfParallelism > 0
+            ? Math.Min(maxDegreeOfParallelism, WpfLibraries.Length)
+            : Math.Max(1, Math.Min(Environment.ProcessorCount, WpfLibraries.Length));
+
+        // Snake-draft LPT-ordered libraries across workerCount persistent worker processes
+        // so each worker pays .NET JIT + WPF warm-host startup only once.
+        var buckets = new List<int>[workerCount];
+        for (int b = 0; b < workerCount; b++)
+            buckets[b] = [];
+        for (int i = 0; i < WpfLibraries.Length; i++)
+        {
+            int round = i / workerCount;
+            int slot = (round % 2 == 0) ? (i % workerCount) : (workerCount - 1 - (i % workerCount));
+            buckets[slot].Add(i);
+        }
+
+        var ordered = new LibraryTimeToTestReport?[WpfLibraries.Length];
+        string workerRoot = Path.Combine(tempDir, "wpf_workers_" + Guid.NewGuid().ToString("N")[..8]);
+        Directory.CreateDirectory(workerRoot);
+
+        try
+        {
+            Parallel.For(0, workerCount, new ParallelOptions { MaxDegreeOfParallelism = workerCount }, bucketIdx =>
+            {
+                var indices = buckets[bucketIdx];
+                if (indices.Count == 0)
+                    return;
+
+                string csvLibs = string.Join(",", indices.Select(i => WpfLibraries[i].Name));
+                string outJson = Path.Combine(workerRoot, $"worker_{bucketIdx}.json");
+                string workerTmp = Path.Combine(workerRoot, $"tmp_{bucketIdx}");
+                Directory.CreateDirectory(workerTmp);
+
+                var psi = new System.Diagnostics.ProcessStartInfo
+                {
+                    FileName = "dotnet",
+                    UseShellExecute = false,
+                    RedirectStandardError = true,
+                    RedirectStandardOutput = true,
+                    CreateNoWindow = true
+                };
+                psi.ArgumentList.Add(validEntryDll);
+                psi.ArgumentList.Add("--wpf-worker");
+                psi.ArgumentList.Add(csvLibs);
+                psi.ArgumentList.Add(maxStatesPerComponent.ToString());
+                psi.ArgumentList.Add(outJson);
+                psi.ArgumentList.Add(workerTmp);
+
+                using var proc = System.Diagnostics.Process.Start(psi);
+                if (proc is not null)
+                {
+                    _ = proc.StandardOutput.ReadToEndAsync();
+                    _ = proc.StandardError.ReadToEndAsync();
+                    proc.WaitForExit(180_000);
+                    if (proc.ExitCode == 0 && File.Exists(outJson))
+                    {
+                        var deserialized = System.Text.Json.JsonSerializer.Deserialize<List<LibraryTimeToTestReport>>(File.ReadAllText(outJson));
+                        if (deserialized is not null)
+                        {
+                            for (int j = 0; j < Math.Min(indices.Count, deserialized.Count); j++)
+                            {
+                                ordered[indices[j]] = deserialized[j];
+                                onLibraryCompleted?.Invoke(deserialized[j]);
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        finally
+        {
+            try { Directory.Delete(workerRoot, recursive: true); } catch { }
+        }
+
+        // Fall back in-process for any worker that did not produce output
+        var results = new List<LibraryTimeToTestReport>(WpfLibraries.Length);
+        for (int i = 0; i < WpfLibraries.Length; i++)
+        {
+            if (ordered[i] is { } rep)
+            {
+                results.Add(rep);
+            }
+            else
+            {
+                var fallback = RunSingleWpfLibrary(WpfLibraries[i].Name, tempDir, maxStatesPerComponent);
+                results.Add(fallback);
+                onLibraryCompleted?.Invoke(fallback);
+            }
+        }
+        return results;
+    }
+
     public static List<LibraryTimeToTestReport> RunAllWpfLibraries(
         string tempDir,
         int maxStatesPerComponent = 12,
         Action<LibraryTimeToTestReport>? onLibraryCompleted = null)
     {
-        var reports = new List<LibraryTimeToTestReport>(5);
+        var reports = new List<LibraryTimeToTestReport>(WpfLibraries.Length);
         var options = HeadlessRenderOptions.ForWpf(360, 180, 1.0, TargetTheme.Light).InCiHashMode();
         var modelOptions = CreateModelTestOptions(maxStatesPerComponent);
-
-        var libraries = new (string Name, Assembly Asm, Action<HeadlessWpfEngine> LoadResources)[]
-        {
-            ("WPF-UI", typeof(global::Wpf.Ui.Controls.Button).Assembly, LoadWpfUiLight),
-            ("MaterialDesignInXAML", typeof(MaterialDesignThemes.Wpf.Card).Assembly, LoadMaterialLight),
-            ("MahApps.Metro", typeof(MahApps.Metro.Controls.ToggleSwitch).Assembly, LoadMahAppsLight),
-            ("HandyControl", typeof(HandyControl.Controls.Tag).Assembly, LoadHandyLight),
-            ("ModernWpfUI", typeof(ModernWpf.Controls.ToggleSwitch).Assembly, LoadModernWpfLight),
-        };
 
         using var engine = new HeadlessWpfEngine();
         // Warm up JIT and warm Window once before measuring libraries
         _ = engine.RenderElement("Warmup", "Warmup", new System.Windows.Controls.Button { Content = "Warmup" }, options, tempDir);
 
-        foreach (var (name, asm, loadResources) in libraries)
+        foreach (var (name, asm, loadResources) in WpfLibraries)
         {
-            loadResources(engine);
-
-            var report = LibraryModelTestRunner.RunForAssembly(
-                libraryName: name,
-                assembly: asm,
-                framework: "WPF",
-                baseControlType: typeof(FrameworkElement),
-                excludePredicate: t => typeof(System.Windows.Window).IsAssignableFrom(t)
-                                       || typeof(System.Windows.Controls.Page).IsAssignableFrom(t)
-                                       || typeof(System.Windows.Controls.Primitives.Popup).IsAssignableFrom(t)
-                                       || typeof(System.Windows.Controls.ToolTip).IsAssignableFrom(t)
-                                       || typeof(System.Windows.Controls.ContextMenu).IsAssignableFrom(t)
-                                       || typeof(System.Windows.Controls.VirtualizingPanel).IsAssignableFrom(t),
-                renderState: (instance, state, sceneId) =>
-                {
-                    var fe = (FrameworkElement)instance;
-                    return engine.RenderElement(name, sceneId, fe, options, tempDir);
-                },
-                maxStatesPerComponent: maxStatesPerComponent,
-                applyVisualState: (instance, stateName) =>
-                {
-                    if (instance is FrameworkElement fe)
-                        System.Windows.VisualStateManager.GoToState(fe, stateName, useTransitions: false);
-                },
-                prepareInstance: instance =>
-                {
-                    if (instance is FrameworkElement fe)
-                    {
-                        fe.HorizontalAlignment = System.Windows.HorizontalAlignment.Center;
-                        fe.VerticalAlignment = System.Windows.VerticalAlignment.Center;
-                    }
-                    if (instance is ContentControl cc && cc.Content is null)
-                        cc.Content = instance.GetType().Name;
-                    TrySetStringProp(instance, "Text", "Sample");
-                    TrySetStringProp(instance, "Header", "Header");
-                },
-                testOptions: modelOptions);
-
+            var report = RunWpfLibraryCore(engine, name, asm, loadResources, options, modelOptions, maxStatesPerComponent, tempDir);
             reports.Add(report);
             onLibraryCompleted?.Invoke(report);
         }
 
         return reports;
+    }
+
+    private static LibraryTimeToTestReport RunWpfLibraryCore(
+        HeadlessWpfEngine engine,
+        string name,
+        Assembly asm,
+        Action<HeadlessWpfEngine> loadResources,
+        HeadlessRenderOptions options,
+        ModelTestOptions modelOptions,
+        int maxStatesPerComponent,
+        string tempDir)
+    {
+        loadResources(engine);
+
+        return LibraryModelTestRunner.RunForAssembly(
+            libraryName: name,
+            assembly: asm,
+            framework: "WPF",
+            baseControlType: typeof(FrameworkElement),
+            excludePredicate: t => typeof(System.Windows.Window).IsAssignableFrom(t)
+                                   || typeof(System.Windows.Controls.Page).IsAssignableFrom(t)
+                                   || typeof(System.Windows.Controls.Primitives.Popup).IsAssignableFrom(t)
+                                   || typeof(System.Windows.Controls.ToolTip).IsAssignableFrom(t)
+                                   || typeof(System.Windows.Controls.ContextMenu).IsAssignableFrom(t)
+                                   || typeof(System.Windows.Controls.VirtualizingPanel).IsAssignableFrom(t)
+                                   || typeof(System.Windows.Documents.Adorner).IsAssignableFrom(t),
+            renderState: (instance, state, sceneId) =>
+            {
+                var fe = (FrameworkElement)instance;
+                if (WpfContainerHostHelper.TryGetCachedHost(fe, out var cachedHost) && cachedHost is not null)
+                    return engine.RenderElement(name, sceneId, cachedHost, options, tempDir);
+                try
+                {
+                    return engine.RenderElement(name, sceneId, fe, options, tempDir);
+                }
+                catch
+                {
+                    var wrapped = WpfContainerHostHelper.GetOrWrapHost(fe);
+                    if (!ReferenceEquals(wrapped, fe))
+                        return engine.RenderElement(name, sceneId, wrapped, options, tempDir);
+                    throw;
+                }
+            },
+            maxStatesPerComponent: maxStatesPerComponent,
+            applyVisualState: (instance, stateName) =>
+            {
+                if (instance is FrameworkElement fe)
+                    System.Windows.VisualStateManager.GoToState(fe, stateName, useTransitions: false);
+            },
+            prepareInstance: instance =>
+            {
+                if (instance is FrameworkElement fe)
+                {
+                    fe.HorizontalAlignment = System.Windows.HorizontalAlignment.Center;
+                    fe.VerticalAlignment = System.Windows.VerticalAlignment.Center;
+                }
+                if (instance is ContentControl cc && cc.Content is null)
+                    cc.Content = instance.GetType().Name;
+                TrySetStringProp(instance, "Text", "Sample");
+                TrySetStringProp(instance, "Header", "Header");
+            },
+            testOptions: modelOptions,
+            applyInteraction: (instance, kind) =>
+            {
+                if (instance is FrameworkElement fe)
+                    WpfSyntheticInput.Apply(fe, kind);
+            });
     }
 
     private static ModelTestOptions CreateModelTestOptions(int maxStatesPerComponent) => new(

@@ -37,7 +37,8 @@ public sealed record ModelTestOptions(
     bool CheckCommutativity = true,
     int MaxCommutativityPairsPerComponent = 2,
     Func<object, ComponentState, RenderArtifact, IReadOnlyList<string>>? SpecOracle = null,
-    int MaxTransitionsPerComponent = int.MaxValue
+    int MaxTransitionsPerComponent = int.MaxValue,
+    bool IncludeSyntheticInteractions = false
 )
 {
     public static ModelTestOptions Exhaustive(
@@ -51,7 +52,8 @@ public sealed record ModelTestOptions(
             CheckCommutativity: true,
             MaxCommutativityPairsPerComponent: int.MaxValue,
             SpecOracle: specOracle,
-            MaxTransitionsPerComponent: int.MaxValue);
+            MaxTransitionsPerComponent: int.MaxValue,
+            IncludeSyntheticInteractions: false);
 }
 
 public sealed record StateAxis(
@@ -758,7 +760,8 @@ public static class LibraryModelTestRunner
         Func<Type, bool>? excludePredicate = null,
         Action<object, string>? applyVisualState = null,
         Action<object>? prepareInstance = null,
-        ModelTestOptions? testOptions = null)
+        ModelTestOptions? testOptions = null,
+        Action<object, SyntheticInteractionKind>? applyInteraction = null)
     {
         var types = DiscoverComponentTypes(assembly, baseControlType, excludePredicate);
         return RunForTypes(
@@ -771,7 +774,8 @@ public static class LibraryModelTestRunner
             maxStatesPerComponent,
             applyVisualState,
             prepareInstance,
-            testOptions);
+            testOptions,
+            applyInteraction);
     }
 
     public static LibraryTimeToTestReport RunForTypes(
@@ -784,7 +788,8 @@ public static class LibraryModelTestRunner
         int maxStatesPerComponent = 8,
         Action<object, string>? applyVisualState = null,
         Action<object>? prepareInstance = null,
-        ModelTestOptions? testOptions = null)
+        ModelTestOptions? testOptions = null,
+        Action<object, SyntheticInteractionKind>? applyInteraction = null)
     {
         var opts = testOptions ?? new ModelTestOptions(MaxStatesPerComponent: maxStatesPerComponent);
         var totalSw = Stopwatch.StartNew();
@@ -816,20 +821,9 @@ public static class LibraryModelTestRunner
             foreach (var type in discovered)
             {
                 var compSw = Stopwatch.StartNew();
-                if (type.IsAbstract || type.IsGenericTypeDefinition || type.GetConstructor(Type.EmptyTypes) is null)
+                if (!TryCreateInstance(type, out var probe, out var skipReason))
                 {
-                    results.Add(new ComponentModelResult(type.Name, 0, 0, 0, 0, 0, 0, 0, "Not default-constructible"));
-                    continue;
-                }
-
-                object? probe;
-                try
-                {
-                    probe = Activator.CreateInstance(type);
-                }
-                catch (Exception ex)
-                {
-                    results.Add(new ComponentModelResult(type.Name, 0, 0, 0, 0, 0, 0, Math.Round(compSw.Elapsed.TotalMilliseconds, 2), $"Ctor threw {ex.GetType().Name}"));
+                    results.Add(new ComponentModelResult(type.Name, 0, 0, 0, 0, 0, 0, Math.Round(compSw.Elapsed.TotalMilliseconds, 2), skipReason));
                     continue;
                 }
 
@@ -1028,13 +1022,74 @@ public static class LibraryModelTestRunner
                                 break;
 
                             // Recover a clean live instance only after a hard render exception
-                            try
+                            if (TryCreateInstance(type, out var recovered, out _) && recovered is not null)
                             {
-                                liveInstance = Activator.CreateInstance(type)!;
+                                liveInstance = recovered;
                                 prepareInstance?.Invoke(liveInstance);
                                 liveAssignments = new Dictionary<string, object?>(state0.Assignments, StringComparer.Ordinal);
                             }
-                            catch { break; }
+                            else
+                            {
+                                break;
+                            }
+                        }
+                    }
+                    // Step 3b: Synthetic pointer/focus/keyboard interaction probe sequence on the live instance
+                    if (opts.IncludeSyntheticInteractions && applyInteraction is not null && baselineSha is not null)
+                    {
+                        ApplyStateDelta(liveInstance, axisByName, liveAssignments, state0.Assignments, applyVisualState, type.Name, 0, "InteractionReset(s0)", compViolations, ref propTotal);
+                        ReadOnlySpan<SyntheticInteractionKind> sequence =
+                        [
+                            SyntheticInteractionKind.PointerOver,
+                            SyntheticInteractionKind.Pressed,
+                            SyntheticInteractionKind.Focused,
+                            SyntheticInteractionKind.KeyActivate,
+                            SyntheticInteractionKind.Normal
+                        ];
+
+                        foreach (var interaction in sequence)
+                        {
+                            string trigger = $"Interact({interaction})";
+                            try
+                            {
+                                applyInteraction(liveInstance, interaction);
+                            }
+                            catch (Exception ex)
+                            {
+                                propTotal++;
+                                compViolations.Add(new ModelOracleViolation(
+                                    ModelOracleKind.RuntimeFault,
+                                    type.Name,
+                                    0,
+                                    trigger,
+                                    $"Synthetic interaction '{interaction}' threw {ex.GetType().Name}: {ex.Message}"));
+                                continue;
+                            }
+
+                            DrainAsyncFaults(capturingSyncCtx, type.Name, 0, trigger, compViolations, ref propTotal);
+                            compLiveTransitions++;
+                            totalLiveTransitions++;
+
+                            if (TryRender(liveInstance, state0, $"{type.Name}_ix_{interaction}", renderState, out var ixArt, out var ixErr))
+                            {
+                                compTransitions++;
+                                totalTransitions++;
+                                compDigests.Add(ixArt.PixelSha256!);
+                                globalDigests.Add(ixArt.PixelSha256!);
+                                RunSpecOracle(opts.SpecOracle, liveInstance, state0, ixArt, type.Name, trigger, compViolations, ref propPassed, ref propTotal);
+                            }
+                            else
+                            {
+                                compFailed++;
+                                failedRenders++;
+                                propTotal++;
+                                compViolations.Add(new ModelOracleViolation(
+                                    ModelOracleKind.RuntimeFault,
+                                    type.Name,
+                                    0,
+                                    trigger,
+                                    ixErr ?? "Render failed after synthetic interaction"));
+                            }
                         }
                     }
                 }
@@ -1451,16 +1506,11 @@ public static class LibraryModelTestRunner
     {
         match = true;
         detail = null;
-        object? instAB = null;
-        object? instBA = null;
-        try
-        {
-            instAB = Activator.CreateInstance(type);
-            instBA = Activator.CreateInstance(type);
-        }
-        catch { return false; }
+        if (!TryCreateInstance(type, out var instAB, out _)
+            || !TryCreateInstance(type, out var instBA, out _)
+            || instAB is null || instBA is null)
+            return false;
 
-        if (instAB is null || instBA is null) return false;
         prepareInstance?.Invoke(instAB);
         prepareInstance?.Invoke(instBA);
 
@@ -1520,6 +1570,147 @@ public static class LibraryModelTestRunner
         }
 
         return true;
+    }
+
+    internal static bool TryCreateInstance(Type type, out object? instance, out string? skipReason)
+    {
+        instance = null;
+        skipReason = null;
+
+        if (type.IsAbstract)
+        {
+            skipReason = "Abstract type";
+            return false;
+        }
+        if (type.IsGenericTypeDefinition)
+        {
+            skipReason = "Open generic type";
+            return false;
+        }
+
+        // 1. Prefer public parameterless constructor
+        var defaultCtor = type.GetConstructor(Type.EmptyTypes);
+        if (defaultCtor is not null)
+        {
+            try
+            {
+                instance = defaultCtor.Invoke(null);
+                return instance is not null;
+            }
+            catch (Exception ex)
+            {
+                var inner = ex is TargetInvocationException tie && tie.InnerException is not null ? tie.InnerException : ex;
+                skipReason = $"Ctor threw {inner.GetType().Name}";
+                return false;
+            }
+        }
+
+        // 2. Synthesize arguments for the simplest satisfiable public constructor
+        var ctors = type.GetConstructors(BindingFlags.Public | BindingFlags.Instance)
+            .OrderBy(c => c.GetParameters().Length)
+            .ToArray();
+
+        if (ctors.Length == 0)
+        {
+            skipReason = "No public constructor";
+            return false;
+        }
+
+        string? lastError = null;
+        foreach (var ctor in ctors)
+        {
+            var parms = ctor.GetParameters();
+            var args = new object?[parms.Length];
+            bool allSatisfied = true;
+            for (int i = 0; i < parms.Length; i++)
+            {
+                if (!TrySynthesizeArgument(parms[i], depth: 0, out args[i]))
+                {
+                    allSatisfied = false;
+                    break;
+                }
+            }
+            if (!allSatisfied)
+                continue;
+
+            try
+            {
+                instance = ctor.Invoke(args);
+                if (instance is not null)
+                    return true;
+            }
+            catch (Exception ex)
+            {
+                var inner = ex is TargetInvocationException tie && tie.InnerException is not null ? tie.InnerException : ex;
+                lastError = $"Ctor threw {inner.GetType().Name}";
+            }
+        }
+
+        skipReason = lastError ?? "No synthesizable public constructor";
+        return false;
+    }
+
+    private static bool TrySynthesizeArgument(ParameterInfo param, int depth, out object? value)
+    {
+        if (param.HasDefaultValue)
+        {
+            value = param.DefaultValue;
+            return true;
+        }
+
+        var pt = param.ParameterType;
+        if (pt == typeof(string)) { value = "Sample"; return true; }
+        if (pt == typeof(bool)) { value = false; return true; }
+        if (pt == typeof(int)) { value = 0; return true; }
+        if (pt == typeof(double)) { value = 0.0; return true; }
+        if (pt == typeof(float)) { value = 0f; return true; }
+        if (pt == typeof(long)) { value = 0L; return true; }
+        if (pt == typeof(decimal)) { value = 0m; return true; }
+        if (pt == typeof(byte)) { value = (byte)0; return true; }
+        if (pt.IsEnum)
+        {
+            var vals = Enum.GetValues(pt);
+            value = vals.Length > 0 ? vals.GetValue(0) : Activator.CreateInstance(pt);
+            return true;
+        }
+        if (Nullable.GetUnderlyingType(pt) is not null)
+        {
+            value = null;
+            return true;
+        }
+        if (pt.IsArray)
+        {
+            value = Array.CreateInstance(pt.GetElementType()!, 0);
+            return true;
+        }
+        if (pt.IsGenericType)
+        {
+            var gtd = pt.GetGenericTypeDefinition();
+            if (gtd == typeof(IEnumerable<>) || gtd == typeof(IReadOnlyList<>) || gtd == typeof(IList<>) || gtd == typeof(ICollection<>) || gtd == typeof(List<>))
+            {
+                var elem = pt.GetGenericArguments()[0];
+                value = Activator.CreateInstance(typeof(List<>).MakeGenericType(elem));
+                return true;
+            }
+        }
+
+        // Depth-limited construction of concrete parameterless dependencies (e.g. SnackbarPresenter, TreeView, UIElement)
+        if (depth == 0 && !pt.IsAbstract && !pt.IsInterface && !pt.IsPointer && pt != typeof(nint) && pt != typeof(nuint))
+        {
+            var depCtor = pt.GetConstructor(Type.EmptyTypes);
+            if (depCtor is not null)
+            {
+                try
+                {
+                    value = depCtor.Invoke(null);
+                    return value is not null;
+                }
+                catch { }
+            }
+        }
+
+        value = null;
+        return false;
     }
 
     private sealed class CapturingSynchronizationContext : SynchronizationContext

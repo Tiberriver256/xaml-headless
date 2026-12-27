@@ -4,6 +4,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <Description>Headless WPF rendering engine on Linux x64 with bundled libwin32headless.so Win32/DWM/UxTheme P/Invoke interception, deterministic virtual timing clock, and synthetic input.</Description>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../XamlHeadless.Core/XamlHeadless.Core.csproj" />
@@ -12,11 +13,24 @@
     <PackageReference Include="SkiaSharp.NativeAssets.Linux.NoDependencies" Version="4.159.0" />
   </ItemGroup>
 
-  <Target Name="BuildWin32Shim" BeforeTargets="AssignTargetPaths" Condition="$([MSBuild]::IsOSPlatform('Linux'))">
+  <Target Name="CompileWin32Shim"
+          Condition="$([MSBuild]::IsOSPlatform('Linux'))"
+          Inputs="$(MSBuildProjectDirectory)/Native/win32_headless_shim.c"
+          Outputs="$(IntermediateOutputPath)native/libwin32headless.so">
     <MakeDir Directories="$(IntermediateOutputPath)native" />
     <Exec Command="gcc -shared -fPIC -O2 -Wall -Wextra &quot;$(MSBuildProjectDirectory)/Native/win32_headless_shim.c&quot; -o &quot;$(IntermediateOutputPath)native/libwin32headless.so&quot; -ldl -lpthread" />
+  </Target>
+
+  <Target Name="BuildWin32Shim"
+          DependsOnTargets="CompileWin32Shim"
+          BeforeTargets="AssignTargetPaths;_GetPackageFiles"
+          Condition="$([MSBuild]::IsOSPlatform('Linux'))">
     <ItemGroup>
-      <None Include="$(IntermediateOutputPath)native/libwin32headless.so" CopyToOutputDirectory="PreserveNewest" Link="libwin32headless.so" />
+      <None Include="$(IntermediateOutputPath)native/libwin32headless.so"
+            CopyToOutputDirectory="PreserveNewest"
+            Link="libwin32headless.so"
+            Pack="true"
+            PackagePath="runtimes/linux-x64/native/libwin32headless.so" />
     </ItemGroup>
   </Target>
 </Project>

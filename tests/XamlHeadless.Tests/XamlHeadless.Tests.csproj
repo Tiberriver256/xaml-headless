@@ -19,5 +19,6 @@
     <ProjectReference Include="..\..\src\XamlHeadless.Diagnostics\XamlHeadless.Diagnostics.csproj" />
     <ProjectReference Include="..\..\src\XamlHeadless.Maui\XamlHeadless.Maui.csproj" />
     <ProjectReference Include="..\..\src\XamlHeadless.Wpf\XamlHeadless.Wpf.csproj" />
+    <ProjectReference Include="..\..\src\XamlHeadless.Cli\XamlHeadless.Cli.csproj" />
   </ItemGroup>
 </Project>

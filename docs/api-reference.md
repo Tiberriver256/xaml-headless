@@ -1,6 +1,6 @@
 # Public API reference
 
-Public types and method signatures across `XamlHeadless.Core`, `XamlHeadless.Wpf`, `XamlHeadless.Maui`, and `XamlHeadless.Verification`.
+Public types and method signatures across `XamlHeadless.Core`, `XamlHeadless.Wpf`, `XamlHeadless.Maui`, `XamlHeadless.Diagnostics`, and `XamlHeadless.Cli`.
 
 ## `XamlHeadless.Core`
 
@@ -24,6 +24,7 @@ public sealed record HeadlessRenderOptions(
 
 - `PlatformProfileKind`: `WpfWindows`, `MauiWindows`, `MauiAndroid`, `MauiIos`.
 - `TargetTheme`: `Light`, `Dark`.
+- `SyntheticInteractionKind`: `Normal`, `PointerOver`, `Pressed`, `Focused`, `KeyActivate`.
 - Presets and modifiers: `ForWpf(...)`, `ForMaui(...)`, `InCiHashMode()`, `WithDarkTheme()`, `WithLightTheme()`, `WithSize(w, h)`, `WithDpi(dpi)`, and `Validate()`.
 
 ### `SnapshotLockfile`
@@ -31,6 +32,11 @@ public sealed record HeadlessRenderOptions(
 - `SnapshotLockfile.Load(string path)` / `Save(string path)` (atomic temp-file rename with ordinally sorted keys).
 - `Record(RenderArtifact)` / `RecordAll(IEnumerable<RenderArtifact>)`.
 - `Compare(IEnumerable<RenderArtifact>)` returning `SnapshotComparison` (`MatchedCount`, `Changed`, `Added`, `Removed`, `Passed`).
+
+### `CalibrationSceneDefinitions`
+
+- `CalibrationSceneDefinitions.WpfScenes` (5 deterministic WPF XAML calibration scenes across light, dark, vector, and 2x HiDPI).
+- `CalibrationSceneDefinitions.MauiScenes` (3 deterministic .NET MAUI XAML calibration scenes across Windows, Android, and iOS).
 
 ### `RenderArtifact` and `RenderPhaseTimings`
 
@@ -89,12 +95,17 @@ public sealed record RenderPhaseTimings(
 | `RenderThemePair(designSystem, sceneName, Func<TargetTheme, FrameworkElement>, baseOptions, outputDir, configureTheme)` | Renders Light and Dark themes in one call. |
 | `RenderWindowWithTree(designSystem, sceneName, Window, options, outputDir)` | Renders a custom `Window` subclass (`FluentWindow`, `MetroWindow`), firing `SourceInitialized` and `Loaded` through `Win32HeadlessShim` and compositing DWM backdrops and open `Popup` overlays. |
 
+### `WpfSyntheticInput` and `WpfContainerHostHelper`
+
+- `WpfSyntheticInput.Apply(FrameworkElement element, SyntheticInteractionKind kind)`. Drives live WPF VisualStateManager transitions, focus, `ButtonBase.OnClick` / `Command.Execute`, and `ToggleButton.IsChecked` toggles.
+- `WpfContainerHostHelper.GetOrWrapHost(FrameworkElement element)` / `TryGetCachedHost(element, out host)`. Wraps child-only controls (`*Item` / `*Tab`, `TreeViewItem`, `TabItem`, `ListViewItem`, `ListBoxItem`, `ComboBoxItem`, `MenuItem`, `ToolBar`) in a matching `ItemsControl` or `ToolBarTray` host without hardcoding library names.
+
 ### `Win32HeadlessShim` and `Win32HeadlessState`
 
 | Member | Behavior |
 | :--- | :--- |
 | `Win32HeadlessShim.IsInstalled` | `true` once `libwin32headless.so` is loaded and the global `DllImportResolver` is registered on Linux. |
-| `Win32HeadlessShim.Install()` | Loads `libwin32headless.so`, hooks loaded third-party assemblies, and subscribes to `AppDomain.CurrentDomain.AssemblyLoad`. |
+| `Win32HeadlessShim.Install()` | Loads `libwin32headless.so` (probing app dir and `runtimes/linux-x64/native/`), hooks loaded third-party assemblies, and subscribes to `AppDomain.CurrentDomain.AssemblyLoad`. |
 | `Win32HeadlessShim.Configure(width, height, dpiScale, isDark, accentArgb = 0xFF0078D4)` | Updates virtual monitor dimensions, DPI (`96 * dpiScale`), theme, and accent color in native state. |
 | `Win32HeadlessShim.GetState()` | Returns `Win32HeadlessState` (`DwmBackdropType`, `DwmDarkMode`, `DwmCornerPreference`, `FrameMargin*`, `PreferredAppMode`, `TotalCalls`). |
 | `Win32HeadlessShim.GetTelemetry()` | Returns `Dictionary<string, int>` mapping `"dll!FunctionName"` to call count. |
@@ -115,14 +126,14 @@ public sealed record RenderPhaseTimings(
 | `RenderViewWithTree(designSystem, sceneName, View, options, outputDir)` | Runs layout, animation settle, and pooled `SKSurface` painting via `SkiaMauiPainter`, returning `(RenderArtifact, LayoutNode)`. |
 | `RenderView(...)` | Convenience overload returning `RenderArtifact`. |
 
-### `MauiPlatformProfile`
+### `MauiPlatformProfile` and `MauiSyntheticInput`
 
-- Built-in profiles: `MauiPlatformProfile.Windows`, `MauiPlatformProfile.Android`, `MauiPlatformProfile.Ios`.
-- Lookup: `MauiPlatformProfile.FromKind(PlatformProfileKind)`.
+- Built-in profiles: `MauiPlatformProfile.Windows`, `MauiPlatformProfile.Android`, `MauiPlatformProfile.Ios`. Lookup via `MauiPlatformProfile.FromKind(PlatformProfileKind)`.
+- `MauiSyntheticInput.Apply(VisualElement element, SyntheticInteractionKind kind)`. Drives MAUI VSM states, `Focus()` / `Unfocus()`, `IButtonController.SendPressed` / `SendClicked`, `Switch.IsToggled`, `CheckBox.IsChecked`, and `TapGestureRecognizer` activation.
 
 ## `XamlHeadless.Diagnostics`
 
-Standalone library (no showcase NuGet dependencies) containing `VisualDiagnosticsAnalyzer` and `CausalProfiler`.
+Standalone library (no showcase NuGet dependencies) containing fault attribution, perceptual diffing, HTML triage reporting, W3C design-token WCAG validation, cross-OS calibration, causal profiling, and stateful MBT.
 
 ### `VisualDiagnosticsAnalyzer`
 
@@ -136,6 +147,22 @@ DiagnosticsReport report = VisualDiagnosticsAnalyzer.Analyze(
     double dpiScale);
 ```
 
+### `VisualDiffEngine` and `VisualTriageReportGenerator`
+
+- `VisualDiffEngine.Compare(string expectedPngPath, string actualPngPath, VisualDiffOptions? options = null, string? sideBySideOutputPath = null)`. Computes per-channel deltas with tolerance, changed bounding box, 8x8 windowed luminance SSIM, and optional 3-panel `Expected | Actual | Diff Heatmap` PNG.
+- `VisualTriageReportGenerator.WriteHtmlReport(string outputHtmlPath, string title, IReadOnlyList<TriageReportEntry> entries, IReadOnlyList<LibraryTimeToTestReport>? modelReports = null)`. Emits a self-contained interactive HTML report with embedded PNG data URIs and status filters.
+
+### `DesignTokenContract`, `DesignTokenSpecOracle`, and `WcagContrast`
+
+- `WcagContrast.RelativeLuminance(SKColor)` and `WcagContrast.ContrastRatio(SKColor, SKColor)` implementing WCAG 2.1 contrast math.
+- `DesignTokenContract.Load(string jsonPath)` / `ParseJson(string json)`. Parses W3C Design Tokens (`$value`, `$type`, `{alias}` references) and per-component expectations.
+- `DesignTokenSpecOracle.Evaluate(LayoutNode root, DesignTokenContract contract, string? pngPath = null, double dpiScale = 1.0)` and `CreateMbtSpecOracle(contract)`.
+
+### `CalibrationEvaluator`
+
+- `CalibrationEvaluator.ComputeBoxIoU(...)` and `ComputeLayoutIoU(LayoutNode referenceRoot, LayoutNode candidateRoot, out double meanIoU, out double minIoU)`.
+- `CalibrationEvaluator.CompareScene(...)` and `CompareDirectories(string referenceDir, string candidateDir, string outputDir, double minSsim = 0.85, double minIoU = 0.85)`. Writes `calibration_report.json`, `calibration_report.html`, `calibration_summary.md`, and diff heatmaps.
+
 ### `CausalProfiler`
 
 - `CausalProfiler.ProfilePipeline(Func<RenderPhaseTimings> runOnce, int warmupRuns = 2, int measuredRuns = 6)`. Returns `List<CausalPhaseProfile>` with phase shares, Amdahl bounds, and virtual-speedup sensitivity.
@@ -143,7 +170,12 @@ DiagnosticsReport report = VisualDiagnosticsAnalyzer.Analyze(
 
 ### `ComponentStateMachineBuilder`, `LibraryModelTestRunner`, and `ModelTestOptions`
 
-- `ComponentStateMachineBuilder.Build(Type componentType, int maxStatesPerComponent = 24, object? defaultInstance = null, bool tryEveryInputInEveryState = false)`. Anchors State 0 to real initial property values (preserving `null` on nullable boolean/enum axes and skipping read-only WPF `DependencyProperty` wrappers), reverse-engineers `StateAxis` (Boolean, Enum, VisualState), `ComponentState`, and Eulerian-ordered `StateTransition` edges, and sets `IsExhaustive` and `TotalPossibleEdges`.
-- `ModelTestOptions` / `ModelTestOptions.Exhaustive(specOracle)`. Configures `MaxStatesPerComponent`, `MaxTransitionsPerComponent`, `TryEveryInputInEveryState`, `CheckPropertyConformance`, `CheckRoundTripVisualInvariance`, `CheckCommutativity`, and optional pluggable `SpecOracle`.
+- `ComponentStateMachineBuilder.Build(Type componentType, int maxStatesPerComponent = 24, object? defaultInstance = null, bool tryEveryInputInEveryState = false)`. Anchors State 0 to real initial property values, reverse-engineers `StateAxis` (Boolean, Enum, VisualState), `ComponentState`, and Eulerian-ordered `StateTransition` edges, and sets `IsExhaustive` and `TotalPossibleEdges`.
+- `ModelTestOptions` / `ModelTestOptions.Exhaustive(specOracle)`. Configures `MaxStatesPerComponent`, `MaxTransitionsPerComponent`, `TryEveryInputInEveryState`, `CheckPropertyConformance`, `CheckRoundTripVisualInvariance`, `CheckCommutativity`, `IncludeSyntheticInteractions`, and optional pluggable `SpecOracle`.
 - `LibraryModelTestRunner.DiscoverComponentTypes(Assembly assembly, Type baseControlType, Func<Type, bool>? excludePredicate = null)`. Discovers all public concrete components in an assembly.
-- `LibraryModelTestRunner.RunForAssembly(...)` / `RunForTypes(...)`. Walks transitions sequentially on a single live control instance under a scoped `CapturingSynchronizationContext`, evaluates all configured `ModelOracleKind` checks (`PropertyConformance`, `RoundTripVisualInvariance`, `Commutativity`, `RuntimeFault`, `SpecOracle`), and returns `LibraryTimeToTestReport` with exhaustive vs bounded counts, live transitions, `ModelOracleViolation` list, and wall-clock **Time to test**.
+- `LibraryModelTestRunner.RunForAssembly(...)` / `RunForTypes(...)`. Synthesizes parameterized constructors, walks transitions and optional synthetic interactions on a single live control instance under a scoped `CapturingSynchronizationContext`, evaluates all configured `ModelOracleKind` checks (`PropertyConformance`, `RoundTripVisualInvariance`, `Commutativity`, `RuntimeFault`, `SpecOracle`), and returns `LibraryTimeToTestReport`.
+
+## `XamlHeadless.Cli` (`xaml-headless` dotnet tool)
+
+- `CliRunner.Run(string[] args, TextWriter? stdout = null, TextWriter? stderr = null)`. Supports `render`, `diff`, `test`, `calibrate compare`, `--help`, and `--version`.
+

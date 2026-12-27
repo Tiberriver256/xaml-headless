@@ -111,12 +111,35 @@ foreach (var theme in new[] { TargetTheme.Light, TargetTheme.Dark })
 }
 ```
 
-## 4. Fast CI regression pattern
+## 4. Fast CI regression, perceptual diffing, and HTML triage reports
 
 Both engines produce identical `PixelSha256` digests across repeated runs. Split CI into two steps:
 
-1. Run CI hash mode (`WritePng: false, WriteLayoutJson: false`) and compare `artifact.PixelSha256` against a committed `snapshots.lock.json`. This runs at 23.9 RPS single-threaded (38.7 RPS on 4 cores) for MAUI and 13.6 RPS for WPF.
-2. When a digest changes, re-render only the changed scenes with `WritePng: true, WriteLayoutJson: true`, run `VisualDiagnosticsAnalyzer.Analyze(...)`, and upload the PNG, `.layout.json`, and `.diagnostics.json` as build artifacts.
+1. Run CI hash mode (`WritePng: false, WriteLayoutJson: false`) and compare `artifact.PixelSha256` against a committed `snapshots.lock.json` via `SnapshotLockfile` or `xaml-headless test`.
+2. When a digest changes, re-render only the changed scenes with `WritePng: true, WriteLayoutJson: true`, run `VisualDiffEngine.Compare(...)` (8x8 windowed SSIM, channel tolerance, changed bounding box, and 3-panel `Expected | Actual | Diff Heatmap` PNG), and emit a single-file interactive HTML report with `VisualTriageReportGenerator.WriteHtmlReport(...)` or `xaml-headless diff --report triage.html`.
+
+### Drop-in CLI and NuGet packages
+
+Pack all 5 libraries and the `xaml-headless` dotnet tool (which bundles prebuilt `runtimes/linux-x64/native/libwin32headless.so` so consumers do not need `gcc`):
+
+```bash
+dotnet pack XamlHeadless.slnx -c Release -o nupkg
+dotnet tool install --local --add-source ./nupkg XamlHeadless.Cli
+
+# Render standalone XAML, diff PNGs, or run full stateful MBT with W3C tokens and lockfiles
+dotnet xaml-headless render button.xaml --framework wpf --out out/
+dotnet xaml-headless diff baseline.png current.png --out diff.png --report triage.html --min-ssim 0.98
+dotnet xaml-headless test MyDesignSystem.dll --framework maui --profile android --interactions --tokens tokens.json --lockfile snapshots.lock.json --report triage.html
+```
+
+### Cross-OS calibration against native Windows WPF
+
+Run `.github/workflows/calibration.yml` (or compare exported manifest directories locally) to verify Linux headless renders against native Windows `RenderTargetBitmap` goldens from `tools/WindowsCalibrationRunner`:
+
+```bash
+dotnet run --project src/XamlHeadless.Verification/XamlHeadless.Verification.csproj -c Release --no-build -- --calibrate-export artifacts/linux
+xaml-headless calibrate compare artifacts/windows artifacts/linux --out artifacts/report --min-ssim 0.80 --min-iou 0.85
+```
 
 ## 5. Font determinism
 

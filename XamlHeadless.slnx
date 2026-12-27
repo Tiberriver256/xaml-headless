@@ -8,6 +8,7 @@
     <Project Path="src/XamlHeadless.Diagnostics/XamlHeadless.Diagnostics.csproj" />
     <Project Path="src/XamlHeadless.Maui/XamlHeadless.Maui.csproj" />
     <Project Path="src/XamlHeadless.Wpf/XamlHeadless.Wpf.csproj" />
+    <Project Path="src/XamlHeadless.Cli/XamlHeadless.Cli.csproj" />
     <Project Path="src/XamlHeadless.Verification/XamlHeadless.Verification.csproj" />
   </Folder>
   <Folder Name="/tests/">

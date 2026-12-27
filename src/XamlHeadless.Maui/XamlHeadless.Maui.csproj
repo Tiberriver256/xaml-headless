@@ -4,6 +4,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <Description>Headless .NET MAUI rendering engine on Linux x64 with Windows, Android, and iOS platform profiles, SkiaSharp rasterization, virtual-time animation stepping, and synthetic input.</Description>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../XamlHeadless.Core/XamlHeadless.Core.csproj" />
