@@ -902,7 +902,6 @@ public static class LibraryModelTestRunner
                 int consecutiveRenderFaults = baselineSha is null ? 1 : 0;
                 var liveAssignments = new Dictionary<string, object?>(state0.Assignments, StringComparer.Ordinal);
                 var coveredEdges = new HashSet<(int, int)>();
-                int transitionsTaken = 0;
 
                 {
                     // Step 2: Round-trip visual invariance oracle (s0 -> sK -> s0) on the CLEAN baseline instance
@@ -928,7 +927,6 @@ public static class LibraryModelTestRunner
                                     renderedStateIds.Add(target.Id);
                                     compTransitions++;
                                     totalTransitions++;
-                                    transitionsTaken++;
                                     coveredEdges.Add((0, target.Id));
                                     string toSha = toArt.PixelSha256!;
                                     compDigests.Add(toSha);
@@ -951,7 +949,6 @@ public static class LibraryModelTestRunner
                                 checksRun++;
                                 compTransitions++;
                                 totalTransitions++;
-                                transitionsTaken++;
                                 coveredEdges.Add((target.Id, 0));
                                 if (opts.CheckPropertyConformance && backApplied.Count > 0)
                                     VerifyPropertyConformance(liveInstance, type, type.Name, state0, backTrigger, backApplied, compViolations, ref propPassed, ref propTotal);
@@ -996,15 +993,17 @@ public static class LibraryModelTestRunner
                         }
                     }
 
-                    // Step 3: Walk remaining planned transitions on the SAME live instance (respecting MaxTransitionsPerComponent)
+                    // Step 3: Walk planned transitions on the SAME live instance (respecting MaxTransitionsPerComponent).
+                    // Skip exact duplicate edges already verified in Step 2 without shrinking the planned transition window.
                     int stepIdx = 0;
+                    int plannedWalked = 0;
                     foreach (var tr in machine.Transitions)
                     {
-                        if (transitionsTaken >= opts.MaxTransitionsPerComponent)
+                        if (plannedWalked >= opts.MaxTransitionsPerComponent)
                             break;
+                        plannedWalked++;
                         if (coveredEdges.Contains((tr.FromStateId, tr.ToStateId)))
                             continue;
-                        transitionsTaken++;
                         stepIdx++;
                         var fromState = machine.States[tr.FromStateId];
                         var toState = machine.States[tr.ToStateId];
@@ -1553,7 +1552,7 @@ public static class LibraryModelTestRunner
         var statePair = new ComponentState(-1, $"{axA.Name}+{axB.Name}", merged);
 
         // Stage 1 (zero renders, ~0.02ms): verify pre-mount property commutativity on fresh instances
-        // so order-dependent setters (e.g. DropDownButton, AutoSuggestBox, PopupBox) are caught without cold mounts.
+        // to catch order-dependent property setters without mounting.
         object? instAB = null;
         object? instBA = null;
         if (TryCreateInstance(type, out var freshAB, out _)
@@ -1595,34 +1594,47 @@ public static class LibraryModelTestRunner
             return false;
         }
 
-        // Stage 2 (warm renders, zero cold mounts): evaluate visual commutativity on the already-mounted liveInstance.
+        // Stage 2 (warm renders, zero cold mounts): evaluate visual and post-render property commutativity
+        // on the already-mounted liveInstance, reading properties AFTER each render pass completes.
         bool warmDiverged = false;
         var dummyViolations = new List<ModelOracleViolation>();
         int dummyTotal = 0;
 
         try
         {
-            // Path 1 on warm liveInstance: reset to s0 -> Set A -> Set B -> render
+            // Path 1 on warm liveInstance: reset to s0 -> Set A -> Set B -> render -> read post-render properties
             ApplyStateDelta(liveInstance, axisByName, liveAssignments, baseline.Assignments, applyVisualState, type.Name, 0, "CommResetAB", dummyViolations, ref dummyTotal);
+            if (baseline.Assignments.TryGetValue(axA.Name, out var baseA1))
+                axA.Property!.SetValue(liveInstance, baseA1);
+            if (baseline.Assignments.TryGetValue(axB.Name, out var baseB1))
+                axB.Property!.SetValue(liveInstance, baseB1);
             axA.Property!.SetValue(liveInstance, valA);
             liveAssignments[axA.Name] = valA;
             axB.Property!.SetValue(liveInstance, valB);
             liveAssignments[axB.Name] = valB;
 
+            bool renderedAB = TryRender(liveInstance, statePair, $"{type.Name}_comm_warm_ab", renderState, out var warmArtAB, out _);
             object? warmA1 = axA.Property.GetValue(liveInstance);
             object? warmB1 = axB.Property.GetValue(liveInstance);
-            bool renderedAB = TryRender(liveInstance, statePair, $"{type.Name}_comm_warm_ab", renderState, out var warmArtAB, out _);
+            liveAssignments[axA.Name] = warmA1;
+            liveAssignments[axB.Name] = warmB1;
 
-            // Path 2 on warm liveInstance: reset to s0 -> Set B -> Set A -> render
+            // Path 2 on warm liveInstance: reset to s0 -> Set B -> Set A -> render -> read post-render properties
             ApplyStateDelta(liveInstance, axisByName, liveAssignments, baseline.Assignments, applyVisualState, type.Name, 0, "CommResetBA", dummyViolations, ref dummyTotal);
+            if (baseline.Assignments.TryGetValue(axA.Name, out var baseA2))
+                axA.Property!.SetValue(liveInstance, baseA2);
+            if (baseline.Assignments.TryGetValue(axB.Name, out var baseB2))
+                axB.Property!.SetValue(liveInstance, baseB2);
             axB.Property!.SetValue(liveInstance, valB);
             liveAssignments[axB.Name] = valB;
             axA.Property!.SetValue(liveInstance, valA);
             liveAssignments[axA.Name] = valA;
 
+            bool renderedBA = TryRender(liveInstance, statePair, $"{type.Name}_comm_warm_ba", renderState, out var warmArtBA, out _);
             object? warmA2 = axA.Property.GetValue(liveInstance);
             object? warmB2 = axB.Property.GetValue(liveInstance);
-            bool renderedBA = TryRender(liveInstance, statePair, $"{type.Name}_comm_warm_ba", renderState, out var warmArtBA, out _);
+            liveAssignments[axA.Name] = warmA2;
+            liveAssignments[axB.Name] = warmB2;
 
             if (!renderedAB || !renderedBA
                 || !Equals(warmA1, warmA2)
@@ -1642,15 +1654,25 @@ public static class LibraryModelTestRunner
 
         // Stage 3 (rare fallback only on warm divergence): render the clean fresh instances from Stage 1
         // to separate genuine order-dependence from residual state on liveInstance.
-        if (!TryRender(instAB, statePair, $"{type.Name}_comm_ab", renderState, out var artAB, out _)
-            || !TryRender(instBA, statePair, $"{type.Name}_comm_ba", renderState, out var artBA, out _))
+        // Read instAB properties immediately while instAB is still mounted, BEFORE TryRender(instBA)
+        // unmounts instAB from the shared host window (which fires Unloaded and closes popups/dropdowns).
+        if (!TryRender(instAB, statePair, $"{type.Name}_comm_ab", renderState, out var artAB, out _))
             return false;
 
-        object? readA1 = null, readB1 = null, readA2 = null, readB2 = null;
+        object? readA1 = null, readB1 = null;
         try
         {
             readA1 = axA.Property!.GetValue(instAB);
             readB1 = axB.Property!.GetValue(instAB);
+        }
+        catch { }
+
+        if (!TryRender(instBA, statePair, $"{type.Name}_comm_ba", renderState, out var artBA, out _))
+            return false;
+
+        object? readA2 = null, readB2 = null;
+        try
+        {
             readA2 = axA.Property!.GetValue(instBA);
             readB2 = axB.Property!.GetValue(instBA);
         }

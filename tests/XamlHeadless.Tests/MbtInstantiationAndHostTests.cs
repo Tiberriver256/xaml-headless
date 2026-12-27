@@ -8,6 +8,7 @@ using Xunit;
 
 namespace XamlHeadless.Tests;
 
+[Collection("HeadlessSerial")]
 public sealed class MbtInstantiationAndHostTests : IDisposable
 {
     private readonly string _tempDir;

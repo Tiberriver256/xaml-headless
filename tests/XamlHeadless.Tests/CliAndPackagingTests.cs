@@ -8,6 +8,7 @@ using Xunit;
 
 namespace XamlHeadless.Tests;
 
+[Collection("HeadlessSerial")]
 public class CliAndPackagingTests : IDisposable
 {
     private readonly string _tempDir;
@@ -53,9 +54,9 @@ public class CliAndPackagingTests : IDisposable
         string wpfOut = Path.Combine(_tempDir, "out_wpf");
         var stdout = new StringWriter();
         var stderr = new StringWriter();
-        int wpfCode = CliRunner.Run(
+        int wpfCode = StaThreadRunner.Run(() => CliRunner.Run(
             ["render", wpfXaml, "--framework", "wpf", "--width", "320", "--height", "120", "--out", wpfOut],
-            stdout, stderr);
+            stdout, stderr));
 
         Assert.Equal(0, wpfCode);
         Assert.True(Directory.GetFiles(wpfOut, "*.png", SearchOption.AllDirectories).Length > 0);

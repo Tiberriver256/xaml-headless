@@ -8,6 +8,7 @@ using Xunit;
 
 namespace XamlHeadless.Tests;
 
+[Collection("HeadlessSerial")]
 public sealed class TokenOracleAndInputTests : IDisposable
 {
     private readonly string _tempDir;

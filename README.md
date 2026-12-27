@@ -205,13 +205,13 @@ var (artifact, layoutTree) = engine.RenderViewWithTree(
 
 Measured results on Linux x64:
 
-- 75 of 75 xUnit tests pass (0 Release warnings across 9 projects), covering property-based tests, differential checks, color-aware SSIM and CIEDE2000 diffs, HTML triage generation, W3C design-token WCAG checks, synthetic pointer/keyboard inputs, cross-OS layout IoU and color calibration, CLI commands, warm host parity, and constructor/container synthesis.
-- Coverlet line coverage: `XamlHeadless.Core` 99.1% (924/932), `XamlHeadless.Wpf` 89.6% (1,604/1,790), `XamlHeadless.Diagnostics` 89.5% (4,106/4,586), `XamlHeadless.Maui` 86.6% (4,088/4,722), `XamlHeadless.Cli` 66.5% (600/902).
+- 78 of 78 xUnit tests pass (0 Release warnings across 9 projects), covering property-based tests, differential checks, color-aware SSIM and CIEDE2000 diffs, HTML triage generation, W3C design-token WCAG checks, synthetic pointer/keyboard inputs, cross-OS layout IoU and color calibration, CLI commands, warm host parity, commutativity soundness, transition budget coverage, and constructor/container synthesis.
+- Coverlet line coverage: `XamlHeadless.Core` 99.1% (462/466), `XamlHeadless.Diagnostics` 89.7% (2,069/2,307), `XamlHeadless.Wpf` 89.6% (802/895), `XamlHeadless.Maui` 86.6% (2,044/2,361), `XamlHeadless.Cli` 66.5% (300/451).
 - 30 of 30 conformance tests pass (18 MAUI and 12 WPF), including 5 consecutive bit-exact SHA-256 runs.
 - 17 of 17 real scenes across 9 unmodified libraries pass with 100.0% engine coverage, 1,743 visual nodes, 717 leaves, 0 errors, and 0 warnings.
 - 3 of 3 controlled fault-injection proofs catch `DS003`, `ASY001`, and `RND002`.
 - 11 hot rendering methods (including `HeadlessWpfEngine.RenderElementCore`) pass compiled IL auditing with 0 `box` opcodes.
-- Single-process model-based testing traverses 426 components (263 exhaustive and 165 bounded), 3,012 states, 6,530 live-instance transitions, and 10,180 oracle checks (99.2% pass rate) across all 9 unmodified libraries in 26.12 seconds wall time (25.88 seconds CPU sum, cutting WPF processor time by 49.6% vs the prior sequential baseline).
+- Single-process model-based testing traverses 426 components (263 exhaustive and 165 bounded), 3,012 states, 6,759 live-instance transitions, and 10,407 oracle checks (99.2% pass rate, 81 violations) across all 9 unmodified libraries in 24.44 seconds wall time (24.23 seconds CPU sum, cutting WPF processor time by 53.5% vs the prior sequential baseline).
 - 150+ exported Win32 C functions intercept 25 live calls across 15 unique Win32 APIs during verification.
 - `dotnet pack -c Release` produces all 5 NuGet packages (`XamlHeadless.Core`, `XamlHeadless.Diagnostics`, `XamlHeadless.Maui`, `XamlHeadless.Wpf` with `runtimes/linux-x64/native/libwin32headless.so`, and `XamlHeadless.Cli`) with 0 warnings.
 
@@ -249,16 +249,16 @@ Measured in `Release` mode on Linux x64 (`.NET 10.0.15`, 4 vCPUs, `360x180` CI h
 
 | Framework | Library | Version | Components (rendered / discovered) | Exhaustive / constructible | States | Live transitions | Oracle checks (passed / total) | Violations | Time to test |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| WPF | [WPF-UI (`Wpf.Ui`)](https://github.com/lepoco/wpfui) | `4.3.0` | `65 / 66` | `40 / 65` | `429` | `946` | `1,376 / 1,382` | `6` | `3.20 s` |
-| WPF | [MaterialDesignInXAML](https://github.com/MaterialDesignInXAML/MaterialDesignInXamlToolkit) | `5.4.0` | `42 / 43` | `27 / 42` | `294` | `649` | `940 / 941` | `1` | `3.70 s` |
-| WPF | [MahApps.Metro](https://github.com/MahApps/MahApps.Metro) and ControlzEx | `3.0.0` | `69 / 78` | `40 / 69` | `512` | `986` | `1,784 / 1,784` | `0` | `4.24 s` |
-| WPF | [HandyControl](https://github.com/HandyOrg/HandyControl) | `3.5.1` | `118 / 123` | `92 / 118` | `671` | `1,555` | `2,215 / 2,220` | `5` | `9.20 s` |
-| WPF | [ModernWpfUI](https://github.com/Kinnara/ModernWpf) | `0.9.6` | `41 / 44` | `24 / 41` | `297` | `669` | `944 / 973` | `29` | `2.35 s` |
-| .NET MAUI | [UraniumUI.Material](https://github.com/enisn/UraniumUI) and MaterialSymbols | `3.0.0` | `22 / 24` | `11 / 22` | `187` | `420` | `619 / 643` | `24` | `890 ms` |
-| .NET MAUI | [AlohaKit](https://github.com/jsuarezruiz/AlohaKit) | `1.0.100` | `18 / 20` | `13 / 19` | `118` | `270` | `400 / 403` | `3` | `376 ms` |
-| .NET MAUI | [Syncfusion.Maui.Toolkit](https://github.com/syncfusion/maui-toolkit) | `1.0.13` | `43 / 55` | `10 / 44` | `454` | `915` | `1,661 / 1,670` | `9` | `1.78 s` |
-| .NET MAUI | [CommunityToolkit.Maui](https://github.com/CommunityToolkit/Maui) and SkiaSharp | `14.2.2` | `8 / 9` | `6 / 8` | `50` | `120` | `161 / 164` | `3` | `142 ms` |
-| **Total** | **9 unmodified MIT libraries** | | **`426 / 462`** | **`263 / 428`** | **`3,012`** | **`6,530`** | **`10,100 / 10,180`** | **`80`** | **`26.12 s` wall (`25.88 s` CPU)** |
+| WPF | [WPF-UI (`Wpf.Ui`)](https://github.com/lepoco/wpfui) | `4.3.0` | `65 / 66` | `40 / 65` | `429` | `971` | `1,401 / 1,407` | `6` | `4.08 s` |
+| WPF | [MaterialDesignInXAML](https://github.com/MaterialDesignInXAML/MaterialDesignInXamlToolkit) | `5.4.0` | `42 / 43` | `27 / 42` | `294` | `677` | `965 / 966` | `1` | `3.06 s` |
+| WPF | [MahApps.Metro](https://github.com/MahApps/MahApps.Metro) and ControlzEx | `3.0.0` | `69 / 78` | `40 / 69` | `512` | `1,025` | `1,823 / 1,823` | `0` | `4.08 s` |
+| WPF | [HandyControl](https://github.com/HandyOrg/HandyControl) | `3.5.1` | `118 / 123` | `92 / 118` | `671` | `1,601` | `2,262 / 2,267` | `5` | `6.93 s` |
+| WPF | [ModernWpfUI](https://github.com/Kinnara/ModernWpf) | `0.9.6` | `41 / 44` | `24 / 41` | `297` | `682` | `956 / 986` | `30` | `2.78 s` |
+| .NET MAUI | [UraniumUI.Material](https://github.com/enisn/UraniumUI) and MaterialSymbols | `3.0.0` | `22 / 24` | `11 / 22` | `187` | `433` | `632 / 656` | `24` | `841 ms` |
+| .NET MAUI | [AlohaKit](https://github.com/jsuarezruiz/AlohaKit) | `1.0.100` | `18 / 20` | `13 / 19` | `118` | `276` | `406 / 409` | `3` | `363 ms` |
+| .NET MAUI | [Syncfusion.Maui.Toolkit](https://github.com/syncfusion/maui-toolkit) | `1.0.13` | `43 / 55` | `10 / 44` | `454` | `970` | `1,716 / 1,725` | `9` | `1.96 s` |
+| .NET MAUI | [CommunityToolkit.Maui](https://github.com/CommunityToolkit/Maui) and SkiaSharp | `14.2.2` | `8 / 9` | `6 / 8` | `50` | `124` | `165 / 168` | `3` | `135 ms` |
+| **Total** | **9 unmodified MIT libraries** | | **`426 / 462`** | **`263 / 428`** | **`3,012`** | **`6,759`** | **`10,326 / 10,407`** | **`81`** | **`24.44 s` wall (`24.23 s` CPU)** |
 
 ## Known limits
 

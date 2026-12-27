@@ -1041,6 +1041,101 @@ public sealed class ModelBasedTestingTests : IDisposable
 
         Assert.Equal(sha1, sha2);
     }
+
+    [Fact]
+    public void CommutativityOracle_Stage3Fallback_DoesNotFalseFail_WhenUnmountResetsPopupProperty()
+    {
+        var options = HeadlessRenderOptions.ForWpf(260, 120, 1.0, TargetTheme.Light).InCiHashMode();
+
+        var report = StaThreadRunner.Run(() =>
+        {
+            using var engine = new HeadlessWpfEngine();
+            // Warm up host window just like a real library test run
+            _ = engine.RenderElement("MBT", "Warmup", new System.Windows.Controls.Border { Width = 20, Height = 20 }, options, _tempDir);
+
+            return LibraryModelTestRunner.RunForTypes(
+                libraryName: "UnmountPopupCommTest",
+                assemblyName: typeof(UnmountClosingPopupWpfControl).Assembly.GetName().Name!,
+                framework: "WPF",
+                candidateTypes: [typeof(UnmountClosingPopupWpfControl)],
+                baseControlType: typeof(System.Windows.FrameworkElement),
+                renderState: (inst, _, sid) => engine.RenderElement("MBT", sid, (System.Windows.FrameworkElement)inst, options, _tempDir),
+                testOptions: new ModelTestOptions(
+                    MaxStatesPerComponent: 8,
+                    CheckPropertyConformance: false,
+                    CheckRoundTripVisualInvariance: false,
+                    CheckCommutativity: true,
+                    MaxCommutativityPairsPerComponent: 2));
+        });
+
+        var comp = Assert.Single(report.Components);
+        Assert.True(comp.CommutativityChecksTotal >= 1);
+        Assert.Equal(comp.CommutativityChecksTotal, comp.CommutativityChecksPassed);
+        Assert.DoesNotContain(report.Violations ?? [], v => v.Kind == ModelOracleKind.Commutativity);
+    }
+
+    [Fact]
+    public void CommutativityOracle_DetectsPostRenderPropertyDivergence_WithIdenticalPixels()
+    {
+        var options = HeadlessRenderOptions.ForWpf(260, 120, 1.0, TargetTheme.Light).InCiHashMode();
+
+        var report = StaThreadRunner.Run(() =>
+        {
+            using var engine = new HeadlessWpfEngine();
+            return LibraryModelTestRunner.RunForTypes(
+                libraryName: "PostRenderCommTest",
+                assemblyName: typeof(PostRenderOrderDependentWpfControl).Assembly.GetName().Name!,
+                framework: "WPF",
+                candidateTypes: [typeof(PostRenderOrderDependentWpfControl)],
+                baseControlType: typeof(System.Windows.FrameworkElement),
+                renderState: (inst, _, sid) => engine.RenderElement("MBT", sid, (System.Windows.FrameworkElement)inst, options, _tempDir),
+                testOptions: new ModelTestOptions(
+                    MaxStatesPerComponent: 8,
+                    CheckPropertyConformance: false,
+                    CheckRoundTripVisualInvariance: false,
+                    CheckCommutativity: true,
+                    MaxCommutativityPairsPerComponent: 2));
+        });
+
+        var comp = Assert.Single(report.Components);
+        Assert.True(comp.CommutativityChecksTotal >= 1);
+        Assert.True(comp.CommutativityChecksPassed < comp.CommutativityChecksTotal);
+        Assert.Contains(report.Violations ?? [], v =>
+            v.Kind == ModelOracleKind.Commutativity
+            && v.ComponentName == nameof(PostRenderOrderDependentWpfControl));
+    }
+
+    [Fact]
+    public void Step2RoundTrip_DoesNotShrinkStep3PlannedTransitionBudget()
+    {
+        using var engine = new HeadlessMauiEngine();
+        var options = HeadlessRenderOptions.ForMaui(PlatformProfileKind.MauiAndroid, 200, 80, 1.0).InCiHashMode();
+        engine.ConfigureEnvironment(options);
+
+        var machine = ComponentStateMachineBuilder.Build(typeof(LatePlannedTransitionFaultView), maxStatesPerComponent: 8, tryEveryInputInEveryState: true);
+        Assert.True(machine.Transitions.Count >= 6);
+
+        var report = LibraryModelTestRunner.RunForTypes(
+            libraryName: "Step3BudgetTest",
+            assemblyName: typeof(LatePlannedTransitionFaultView).Assembly.GetName().Name!,
+            framework: ".NET MAUI",
+            candidateTypes: [typeof(LatePlannedTransitionFaultView)],
+            baseControlType: typeof(Microsoft.Maui.Controls.View),
+            renderState: (inst, _, sid) => engine.RenderView("MBT", sid, (Microsoft.Maui.Controls.View)inst, options, _tempDir),
+            testOptions: new ModelTestOptions(
+                MaxStatesPerComponent: 8,
+                MaxTransitionsPerComponent: 6,
+                TryEveryInputInEveryState: true,
+                CheckPropertyConformance: true,
+                CheckRoundTripVisualInvariance: true,
+                MaxRoundTripChecksPerComponent: 3,
+                CheckCommutativity: false));
+
+        // Even with 3 round-trip checks (6 round-trip renders) in Step 2, Step 3 must still walk
+        // all 6 planned transitions (skipping only duplicate edges already verified in Step 2).
+        var comp = Assert.Single(report.Components);
+        Assert.True(comp.StatesRendered >= 5, $"Expected Step 3 to still cover planned transitions beyond Step 2 round trips, only rendered {comp.StatesRendered} states");
+    }
 }
 
 public sealed class ReadOnlyDpAndNullableEnumWpfControl : System.Windows.Controls.Border
@@ -1374,4 +1469,118 @@ public sealed class ThrowingMeasureWpfControl : System.Windows.FrameworkElement
 {
     protected override System.Windows.Size MeasureOverride(System.Windows.Size availableSize)
         => throw new InvalidOperationException("Simulated mid-Measure layout abort");
+}
+
+public sealed class UnmountClosingPopupWpfControl : System.Windows.Controls.Border
+{
+    private bool _isPopupOpen;
+    private bool _useAltPlacement;
+    private int _openCount;
+
+    public bool IsPopupOpen
+    {
+        get => _isPopupOpen;
+        set
+        {
+            if (_isPopupOpen != value)
+            {
+                _isPopupOpen = value;
+                if (value) _openCount++;
+                UpdateVisual();
+            }
+        }
+    }
+
+    public bool UseAltPlacement
+    {
+        get => _useAltPlacement;
+        set
+        {
+            _useAltPlacement = value;
+            UpdateVisual();
+        }
+    }
+
+    public UnmountClosingPopupWpfControl()
+    {
+        Width = 120;
+        Height = 40;
+        Background = System.Windows.Media.Brushes.Gray;
+        Unloaded += (_, _) => _isPopupOpen = false;
+    }
+
+    private void UpdateVisual()
+    {
+        if (!_isPopupOpen)
+        {
+            Background = System.Windows.Media.Brushes.Gray;
+            return;
+        }
+
+        // Fresh instances (_openCount == 1) always paint MediumSeaGreen regardless of setter order.
+        // Residual state on a heavily-mutated liveInstance (_openCount > 2) alternates color to force Stage 3 fallback.
+        Background = _openCount <= 2
+            ? System.Windows.Media.Brushes.MediumSeaGreen
+            : (_openCount % 2 == 0 ? System.Windows.Media.Brushes.Coral : System.Windows.Media.Brushes.SteelBlue);
+    }
+}
+
+public sealed class PostRenderOrderDependentWpfControl : System.Windows.Controls.Border
+{
+    private bool _flagA;
+    private bool _flagB;
+    private bool _aSetBeforeB;
+
+    public bool FlagA
+    {
+        get => _flagA;
+        set
+        {
+            _flagA = value;
+            if (!value) _aSetBeforeB = false;
+        }
+    }
+
+    public bool FlagB
+    {
+        get => _flagB;
+        set
+        {
+            _flagB = value;
+            if (value && _flagA)
+            {
+                _aSetBeforeB = true;
+                Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Background, new Action(() =>
+                {
+                    if (_aSetBeforeB)
+                        _flagB = false;
+                }));
+            }
+            else if (!value)
+            {
+                _aSetBeforeB = false;
+            }
+        }
+    }
+
+    public PostRenderOrderDependentWpfControl()
+    {
+        Width = 120;
+        Height = 40;
+        Background = System.Windows.Media.Brushes.SlateBlue;
+    }
+}
+
+public sealed class LatePlannedTransitionFaultView : Microsoft.Maui.Controls.Button
+{
+    public bool Alpha { get; set; }
+    public bool Beta { get; set; }
+    public bool Gamma { get; set; }
+
+    public LatePlannedTransitionFaultView()
+    {
+        Text = "BudgetTest";
+        WidthRequest = 140;
+        HeightRequest = 40;
+    }
 }
